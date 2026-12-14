@@ -1,18 +1,261 @@
 package com.shiati.messenger
 
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 
-/** شاشة محادثة فردية — تُستكمل في المرحلة 5 (هيكل المرحلة 1). */
+/** محادثة فردية: عرض الرسائل (محلياً ثم مزامنة) وإرسال واستقبال فوري عبر WS. */
 class ChatActivity : AppCompatActivity() {
+
+    private lateinit var store: MessengerStore
+    private lateinit var peer: String
+    private lateinit var myUsername: String
+    private lateinit var messagesContainer: LinearLayout
+    private lateinit var scrollView: ScrollView
+    private lateinit var inputField: EditText
+    private lateinit var statusText: TextView
+
+    private val wsListener = object : MessengerWs.Listener {
+        override fun onNewMessage(message: ChatMessage) {
+            if (message.from == peer || message.to == peer) {
+                runOnUiThread {
+                    renderAll()
+                    if (message.from == peer) markReadNow()
+                }
+            }
+        }
+
+        override fun onPeerRead(from: String) {
+            if (from == peer) runOnUiThread { renderAll() }
+        }
+
+        override fun onConnectionChanged(connected: Boolean) {
+            runOnUiThread {
+                statusText.text = if (connected) "متصل" else "غير متصل — إعادة محاولة تلقائية..."
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(TextView(this).apply {
-            text = "محادثة (المرحلة 5)"
-            textSize = 20f
-            gravity = Gravity.CENTER
+        peer = intent.getStringExtra("peer") ?: run {
+            finish()
+            return
+        }
+        if (!SessionStore.isLoggedIn(this)) {
+            finish()
+            return
+        }
+        myUsername = SessionStore.username(this) ?: ""
+        store = MessengerStore(this)
+        buildUi()
+        renderAll()
+        syncFromServer()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        MessengerWs.listener = wsListener
+        MessengerWs.connect(this)
+        syncFromServer()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (MessengerWs.listener === wsListener) MessengerWs.listener = null
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun roundedBg(fill: Int, radiusDp: Int): GradientDrawable {
+        val d = GradientDrawable()
+        d.shape = GradientDrawable.RECTANGLE
+        d.cornerRadius = dp(radiusDp).toFloat()
+        d.setColor(fill)
+        return d
+    }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F3F8F4"))
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(10))
+            setBackgroundColor(Color.parseColor("#0B6B44"))
+        }
+        header.addView(TextView(this).apply {
+            text = peer
+            textSize = 21f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
         })
+        statusText = TextView(this).apply {
+            text = "جارٍ الاتصال..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#BFE3CF"))
+        }
+        header.addView(statusText)
+        root.addView(header)
+
+        scrollView = ScrollView(this)
+        messagesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        scrollView.addView(messagesContainer)
+        root.addView(
+            scrollView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+            setBackgroundColor(Color.WHITE)
+        }
+        inputField = EditText(this).apply {
+            hint = "اكتب رسالة..."
+            textSize = 17f
+            setSingleLine(false)
+            maxLines = 4
+            setTextColor(Color.parseColor("#14231B"))
+            background = roundedBg(Color.parseColor("#F3F8F4"), 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        inputRow.addView(inputField)
+        val sendBtn = Button(this).apply {
+            text = "إرسال"
+            textSize = 16f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#0B6B44"), 14)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(dp(8), 0, 0, 0)
+            layoutParams = lp
+            setOnClickListener { onSend() }
+        }
+        inputRow.addView(sendBtn)
+        root.addView(inputRow)
+
+        setContentView(root)
+    }
+
+    private fun renderAll() {
+        messagesContainer.removeAllViews()
+        val messages = store.messagesFor(peer)
+        if (messages.isEmpty()) {
+            messagesContainer.addView(TextView(this).apply {
+                text = "لا رسائل بعد. أرسل أول رسالة!"
+                textSize = 16f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(32), 0, 0)
+                setTextColor(Color.parseColor("#64796B"))
+            })
+            return
+        }
+        for (m in messages) {
+            messagesContainer.addView(bubbleView(m))
+        }
+        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun bubbleView(m: ChatMessage): View {
+        val mine = m.from == myUsername
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (mine) Gravity.END else Gravity.START
+            setPadding(0, dp(3), 0, dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = roundedBg(
+                if (mine) Color.parseColor("#0B6B44") else Color.WHITE, 14
+            )
+            if (!mine) {
+                // حدّ نعناعي خفيف لفقاعات الطرف الآخر عبر Stroke في خلفية مرسومة يدوياً
+                (background as GradientDrawable).setStroke(dp(1), Color.parseColor("#D8EADD"))
+            }
+        }
+        column.addView(TextView(this).apply {
+            text = m.body
+            textSize = 17f
+            setTextColor(if (mine) Color.WHITE else Color.parseColor("#14231B"))
+        })
+        val meta = MainActivity.formatTime(m.createdAt) +
+            if (mine) (if (m.read) "  ✓✓" else "  ✓") else ""
+        column.addView(TextView(this).apply {
+            text = meta
+            textSize = 11f
+            gravity = Gravity.END
+            setTextColor(if (mine) Color.parseColor("#BFE3CF") else Color.parseColor("#64796B"))
+            setPadding(0, dp(3), 0, 0)
+        })
+        row.addView(column)
+        return row
+    }
+
+    private fun onSend() {
+        val text = inputField.text.toString().trim()
+        if (text.isEmpty()) return
+        inputField.text.clear()
+        ApiClient.sendMessage(this, peer, text,
+            onOk = { msg ->
+                runOnUiThread {
+                    store.insertMessages(peer, listOf(msg), myUsername)
+                    renderAll()
+                }
+            },
+            onErr = { err ->
+                runOnUiThread {
+                    inputField.setText(text)
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                }
+            })
+    }
+
+    private fun syncFromServer() {
+        val after = store.lastServerId(peer)
+        ApiClient.fetchMessages(this, peer, after,
+            onOk = { list ->
+                runOnUiThread {
+                    if (list.isNotEmpty()) {
+                        store.insertMessages(peer, list, myUsername)
+                        renderAll()
+                    }
+                    markReadNow()
+                }
+            },
+            onErr = { err ->
+                runOnUiThread { statusText.text = err }
+            })
+    }
+
+    private fun markReadNow() {
+        if (store.countUnread(peer, myUsername) == 0) return
+        store.markIncomingRead(peer, myUsername)
+        ApiClient.markRead(this, peer,
+            onOk = { runOnUiThread { renderAll() } },
+            onErr = {})
     }
 }

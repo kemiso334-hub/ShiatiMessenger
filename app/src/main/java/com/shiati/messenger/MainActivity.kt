@@ -2,15 +2,47 @@ package com.shiati.messenger
 
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-/** الشاشة الرئيسية: تعرض المستخدم الحالي وتسجيل الخروج (قائمة المحادثات في المرحلة 5). */
+/** قائمة المحادثات + بحث مستخدم + تسجيل خروج. تتزامن مع الخادم عند الفتح وتستقبل فورياً عبر WS. */
 class MainActivity : AppCompatActivity() {
+
+    private lateinit var store: MessengerStore
+    private lateinit var listContainer: LinearLayout
+    private lateinit var statusText: TextView
+    private lateinit var myUsername: String
+
+    private val wsListener = object : MessengerWs.Listener {
+        override fun onNewMessage(message: ChatMessage) {
+            runOnUiThread { renderConversations() }
+        }
+
+        override fun onPeerRead(peer: String) {
+            runOnUiThread { renderConversations() }
+        }
+
+        override fun onConnectionChanged(connected: Boolean) {
+            runOnUiThread {
+                statusText.text = if (connected) "متصل" else "غير متصل — إعادة محاولة تلقائية..."
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (!SessionStore.isLoggedIn(this)) {
@@ -18,51 +50,262 @@ class MainActivity : AppCompatActivity() {
             finish()
             return
         }
+        myUsername = SessionStore.username(this) ?: ""
+        store = MessengerStore(this)
+        buildUi()
+        renderConversations()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        MessengerWs.listener = wsListener
+        MessengerWs.connect(this)
+        syncConversations()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (MessengerWs.listener === wsListener) MessengerWs.listener = null
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun roundedBg(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable {
+        val d = GradientDrawable()
+        d.shape = GradientDrawable.RECTANGLE
+        d.cornerRadius = dp(radiusDp).toFloat()
+        d.setColor(fill)
+        if (stroke != 0) d.setStroke(dp(1), stroke)
+        return d
+    }
+
+    private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(48), dp(24), dp(24))
+            setPadding(dp(20), dp(24), dp(20), dp(16))
             setBackgroundColor(Color.parseColor("#F3F8F4"))
         }
+
         root.addView(TextView(this).apply {
             text = "ماسنجر شيعتي"
             textSize = 28f
             gravity = Gravity.CENTER
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setTextColor(Color.parseColor("#0B6B44"))
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(4))
         })
         root.addView(TextView(this).apply {
-            text = "مسجل باسم: " + (SessionStore.username(this@MainActivity) ?: "")
-            textSize = 17f
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#14231B"))
-            setPadding(0, 0, 0, dp(8))
-        })
-        root.addView(TextView(this).apply {
-            text = "الخادم: " + SessionStore.baseUrl(this@MainActivity)
-            textSize = 14f
+            text = "مسجل باسم: $myUsername"
+            textSize = 15f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#64796B"))
-            setPadding(0, 0, 0, dp(28))
+            setPadding(0, 0, 0, dp(16))
         })
-        root.addView(Button(this).apply {
-            text = "تسجيل الخروج"
-            textSize = 17f
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
-                setColor(Color.parseColor("#0B6B44"))
-            }
-            setPadding(dp(14), dp(13), dp(14), dp(13))
-            setOnClickListener {
-                SessionStore.clear(this@MainActivity)
-                startActivity(Intent(this@MainActivity, LoginActivity::class.java))
-                finish()
-            }
-        })
+
+        statusText = TextView(this).apply {
+            text = "جارٍ الاتصال..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#64796B"))
+            setPadding(0, 0, 0, dp(12))
+        }
+        root.addView(statusText)
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val searchBtn = actionButton("بحث عن مستخدم") { showSearchDialog() }
+        actions.addView(searchBtn)
+        val logoutBtn = actionButton("تسجيل الخروج") {
+            MessengerWs.disconnect()
+            SessionStore.clear(this@MainActivity)
+            startActivity(Intent(this@MainActivity, LoginActivity::class.java))
+            finish()
+        }
+        actions.addView(logoutBtn)
+        root.addView(actions)
+
+        val scroll = ScrollView(this)
+        listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(listContainer)
+        val lp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        )
+        lp.setMargins(0, dp(16), 0, 0)
+        scroll.layoutParams = lp
+        root.addView(scroll)
+
         setContentView(root)
     }
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+    private fun actionButton(text: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            this.text = text
+            textSize = 15f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#0B6B44"), 0, 14)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            lp.setMargins(dp(4), 0, dp(4), 0)
+            layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun syncConversations() {
+        ApiClient.fetchConversations(this,
+            onOk = { list ->
+                runOnUiThread {
+                    for (c in list) store.upsertPeer(c)
+                    renderConversations()
+                }
+            },
+            onErr = { msg ->
+                runOnUiThread {
+                    renderConversations()
+                    statusText.text = msg
+                }
+            })
+    }
+
+    private fun renderConversations() {
+        listContainer.removeAllViews()
+        val peers = store.peers()
+        if (peers.isEmpty()) {
+            listContainer.addView(TextView(this).apply {
+                text = "لا محادثات بعد.\nابحث عن مستخدم لبدء محادثة."
+                textSize = 16f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(32), 0, 0)
+                setTextColor(Color.parseColor("#64796B"))
+            })
+            return
+        }
+        for (conv in peers) {
+            listContainer.addView(conversationRow(conv))
+        }
+    }
+
+    private fun conversationRow(conv: Conversation): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundedBg(Color.WHITE, Color.parseColor("#D8EADD"), 14)
+            setOnClickListener {
+                val intent = Intent(this@MainActivity, ChatActivity::class.java)
+                intent.putExtra("peer", conv.username)
+                startActivity(intent)
+            }
+        }
+        val lp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        lp.setMargins(0, 0, 0, dp(8))
+        row.layoutParams = lp
+
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(TextView(this).apply {
+            text = conv.username
+            textSize = 18f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#14231B"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        texts.addView(TextView(this).apply {
+            text = if (conv.lastBody.isEmpty()) "ابدأ المحادثة..." else conv.lastBody
+            textSize = 14f
+            setTextColor(Color.parseColor("#64796B"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        row.addView(texts)
+
+        row.addView(TextView(this).apply {
+            text = formatTime(conv.lastAt)
+            textSize = 12f
+            setTextColor(Color.parseColor("#64796B"))
+            setPadding(dp(8), 0, 0, 0)
+        })
+
+        if (conv.unread > 0) {
+            row.addView(TextView(this).apply {
+                text = conv.unread.toString()
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#0B6B44"))
+                }
+                val sz = dp(26)
+                layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                    setMargins(dp(8), 0, 0, 0)
+                }
+            })
+        }
+        return row
+    }
+
+    private fun showSearchDialog() {
+        val input = EditText(this).apply {
+            hint = "اسم المستخدم..."
+            textSize = 17f
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("بحث عن مستخدم")
+            .setView(input)
+            .setPositiveButton("بحث") { _, _ ->
+                val q = input.text.toString().trim()
+                if (q.isEmpty()) {
+                    Toast.makeText(this, "أدخل اسم مستخدم للبحث", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                ApiClient.searchUsers(this, q,
+                    onOk = { users ->
+                        runOnUiThread { showSearchResults(q, users) }
+                    },
+                    onErr = { msg -> runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() } })
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showSearchResults(query: String, users: List<String>) {
+        if (users.isEmpty()) {
+            Toast.makeText(this, "لا مستخدمين بهذا الاسم", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("نتائج البحث عن: $query")
+            .setItems(users.toTypedArray()) { _, which ->
+                val peer = users[which]
+                store.upsertPeer(
+                    Conversation(peer, "", System.currentTimeMillis(), 0)
+                )
+                val intent = Intent(this, ChatActivity::class.java)
+                intent.putExtra("peer", peer)
+                startActivity(intent)
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    companion object {
+        fun formatTime(ms: Long): String {
+            if (ms <= 0L) return ""
+            val now = java.util.Calendar.getInstance()
+            val cal = java.util.Calendar.getInstance().apply { timeInMillis = ms }
+            val sameDay = now.get(java.util.Calendar.YEAR) == cal.get(java.util.Calendar.YEAR) &&
+                now.get(java.util.Calendar.DAY_OF_YEAR) == cal.get(java.util.Calendar.DAY_OF_YEAR)
+            return if (sameDay) {
+                SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
+            } else {
+                SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(ms))
+            }
+        }
+    }
 }

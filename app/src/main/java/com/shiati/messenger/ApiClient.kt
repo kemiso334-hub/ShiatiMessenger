@@ -5,6 +5,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -39,12 +40,30 @@ object SessionStore {
     fun isLoggedIn(context: Context): Boolean = !token(context).isNullOrEmpty()
 }
 
-/** عميل API بسيط: تسجيل ودخول عبر OkHttp مع رد JSON. */
+data class Conversation(
+    val username: String,
+    val lastBody: String,
+    val lastAt: Long,
+    val unread: Int
+)
+
+data class ChatMessage(
+    val id: Long,
+    val from: String,
+    val to: String,
+    val body: String,
+    val createdAt: Long,
+    val read: Boolean
+)
+
+/** عميل API: مصادقة ومحادثات ورسائل عبر OkHttp مع ردات JSON. */
 object ApiClient {
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    private val JSON_MEDIA = "application/json".toMediaType()
 
     interface AuthCallback {
         fun onSuccess(token: String, username: String)
@@ -60,42 +79,154 @@ object ApiClient {
     }
 
     private fun postAuth(baseUrl: String, path: String, username: String, password: String, cb: AuthCallback) {
-        val body = JSONObject()
-            .put("username", username)
-            .put("password", password)
-            .toString()
-            .toRequestBody("application/json".toMediaType())
-        val request = Request.Builder()
-            .url(baseUrl.trimEnd('/') + path)
-            .post(body)
-            .build()
-        client.newCall(request).enqueue(object : okhttp3.Callback {
+        val body = JSONObject().put("username", username).put("password", password).toString()
+        request("POST", baseUrl, path, body, null,
+            onOk = { json ->
+                try {
+                    cb.onSuccess(json.getString("token"), json.getString("username"))
+                } catch (e: Exception) {
+                    cb.onError("رد غير صالح من الخادم")
+                }
+            },
+            onErr = { msg -> cb.onError(msg) })
+    }
+
+    fun searchUsers(context: Context, query: String,
+                    onOk: (List<String>) -> Unit, onErr: (String) -> Unit) {
+        val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+        get(context, "/api/users?q=$encoded",
+            onOk = { json ->
+                val arr = json.optJSONArray("users") ?: JSONArray()
+                val out = ArrayList<String>()
+                for (i in 0 until arr.length()) out.add(arr.optJSONObject(i)?.optString("username") ?: "")
+                onOk(out.filter { it.isNotEmpty() })
+            },
+            onErr = onErr)
+    }
+
+    fun fetchConversations(context: Context,
+                           onOk: (List<Conversation>) -> Unit, onErr: (String) -> Unit) {
+        get(context, "/api/conversations",
+            onOk = { json ->
+                val arr = json.optJSONArray("conversations") ?: JSONArray()
+                val out = ArrayList<Conversation>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    out.add(
+                        Conversation(
+                            username = o.optString("username"),
+                            lastBody = o.optString("last_body"),
+                            lastAt = o.optLong("last_at"),
+                            unread = o.optInt("unread")
+                        )
+                    )
+                }
+                onOk(out)
+            },
+            onErr = onErr)
+    }
+
+    fun fetchMessages(context: Context, peer: String, afterId: Long,
+                      onOk: (List<ChatMessage>) -> Unit, onErr: (String) -> Unit) {
+        val encPeer = java.net.URLEncoder.encode(peer, "UTF-8")
+        get(context, "/api/messages?user=$encPeer&after=$afterId&limit=200",
+            onOk = { json -> onOk(parseMessages(json)) },
+            onErr = onErr)
+    }
+
+    fun sendMessage(context: Context, to: String, body: String,
+                    onOk: (ChatMessage) -> Unit, onErr: (String) -> Unit) {
+        val payload = JSONObject().put("to", to).put("body", body).toString()
+        request("POST", SessionStore.baseUrl(context), "/api/messages", payload, SessionStore.token(context),
+            onOk = { json ->
+                try {
+                    onOk(parseMessage(json))
+                } catch (e: Exception) {
+                    onErr("رد غير صالح من الخادم")
+                }
+            },
+            onErr = onErr)
+    }
+
+    fun markRead(context: Context, from: String,
+                 onOk: () -> Unit, onErr: (String) -> Unit) {
+        val payload = JSONObject().put("from", from).toString()
+        request("POST", SessionStore.baseUrl(context), "/api/messages/read", payload, SessionStore.token(context),
+            onOk = { onOk() },
+            onErr = onErr)
+    }
+
+    private fun parseMessages(json: JSONObject): List<ChatMessage> {
+        val arr = json.optJSONArray("messages") ?: JSONArray()
+        val out = ArrayList<ChatMessage>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(parseMessage(o))
+        }
+        return out
+    }
+
+    private fun parseMessage(o: JSONObject): ChatMessage {
+        return ChatMessage(
+            id = o.optLong("id"),
+            from = o.optString("from"),
+            to = o.optString("to"),
+            body = o.optString("body"),
+            createdAt = o.optLong("created_at"),
+            read = o.optBoolean("read")
+        )
+    }
+
+    private fun get(context: Context, path: String,
+                    onOk: (JSONObject) -> Unit, onErr: (String) -> Unit) {
+        request("GET", SessionStore.baseUrl(context), path, null, SessionStore.token(context), onOk, onErr)
+    }
+
+    private fun request(method: String, baseUrl: String, path: String, bodyJson: String?,
+                        token: String?, onOk: (JSONObject) -> Unit, onErr: (String) -> Unit) {
+        val builder = Request.Builder().url(baseUrl.trimEnd('/') + path)
+        if (token != null) builder.header("Authorization", "Bearer $token")
+        if (method == "POST") {
+            builder.post((bodyJson ?: "{}").toRequestBody(JSON_MEDIA))
+        }
+        client.newCall(builder.build()).enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                cb.onError("تعذر الاتصال بالخادم. تأكد من عنوان الخادم وأن الخادم يعمل.")
+                onErr("تعذر الاتصال بالخادم")
             }
 
             override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                 val text = response.body?.string() ?: ""
                 if (response.isSuccessful) {
                     try {
-                        val json = JSONObject(text)
-                        cb.onSuccess(json.getString("token"), json.getString("username"))
+                        onOk(JSONObject(text))
                     } catch (e: Exception) {
-                        cb.onError("رد غير صالح من الخادم")
+                        onErr("رد غير صالح من الخادم")
                     }
                 } else {
                     val code = try { JSONObject(text).optString("error", "") } catch (e: Exception) { "" }
-                    cb.onError(
+                    onErr(
                         when (code) {
-                            "invalid_credentials" -> "بيانات الدخول غير صحيحة"
-                            "username_taken" -> "اسم المستخدم مستخدم مسبقاً، اختر اسماً آخر"
-                            "invalid_username" -> "اسم مستخدم غير صالح (3–20 حرفاً أو رقماً أو شرطة سفلية)"
-                            "password_too_short" -> "كلمة المرور قصيرة (6 أحرف على الأقل)"
-                            else -> "تعذر إتمام العملية (رمز " + response.code + ")"
+                            "unauthorized" -> "انتهت الجلسة، سجّل الدخول من جديد"
+                            "user_not_found" -> "المستخدم غير موجود"
+                            "invalid_message" -> "رسالة غير صالحة"
+                            "message_too_long" -> "الرسالة طويلة جداً"
+                            "cannot_message_self" -> "لا يمكنك مراسلة نفسك"
+                            else -> "خطأ من الخادم (رمز " + response.code + ")"
                         }
                     )
                 }
             }
         })
+    }
+
+    fun wsUrl(context: Context): String {
+        val base = SessionStore.baseUrl(context)
+        val wsBase = when {
+            base.startsWith("https://") -> "wss://" + base.removePrefix("https://")
+            base.startsWith("http://") -> "ws://" + base.removePrefix("http://")
+            else -> base
+        }
+        val token = SessionStore.token(context) ?: ""
+        return wsBase.trimEnd('/') + "/ws?token=" + java.net.URLEncoder.encode(token, "UTF-8")
     }
 }
