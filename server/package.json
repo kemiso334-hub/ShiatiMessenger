@@ -1,0 +1,13 @@
+{
+  "name": "shiati-messenger-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Shiati Messenger - simple 1:1 text messaging server (Node + SQLite + WebSocket)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.17.1"
+  }
+}
