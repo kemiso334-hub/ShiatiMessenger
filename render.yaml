@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: shiati-messenger
+    runtime: node
+    rootDir: server
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
+    plan: free
+    envVars:
+      - key: PORT
+        generateValue: true
