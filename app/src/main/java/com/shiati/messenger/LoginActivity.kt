@@ -80,6 +80,15 @@ class LoginActivity : AppCompatActivity() {
         registerBtn = plainButton("إنشاء حساب جديد") { submit(login = false) }
         root.addView(registerBtn)
 
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            var imeBottom = 0
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+            }
+            v.setPadding(dp(24), dp(48), dp(24), dp(24) + imeBottom)
+            insets
+        }
+
         setContentView(root)
     }
 

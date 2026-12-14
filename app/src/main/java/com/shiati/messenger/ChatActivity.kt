@@ -154,9 +154,15 @@ class ChatActivity : AppCompatActivity() {
         inputRow.addView(sendBtn)
         root.addView(inputRow)
 
-        // عند ظهور الكيبورد ينكمش الجذر (adjustResize) فيبقى صف الإدخال ظاهراً،
+        // مع edge-to-edge (targetSdk 35) لا يكفي adjustResize وحده:
+        // نطبّق حشوة سفلية بحجم الكيبورد فيبقى صف الإدخال والإرسال ظاهرين فوقه دائماً،
         // ونمرّر لأسفل الرسائل تلقائياً.
         root.setOnApplyWindowInsetsListener { v, insets ->
+            var imeBottom = 0
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+            }
+            v.setPadding(0, 0, 0, imeBottom)
             v.post { scrollView.fullScroll(View.FOCUS_DOWN) }
             insets
         }
