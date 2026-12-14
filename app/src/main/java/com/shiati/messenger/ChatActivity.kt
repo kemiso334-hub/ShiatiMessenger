@@ -154,6 +154,13 @@ class ChatActivity : AppCompatActivity() {
         inputRow.addView(sendBtn)
         root.addView(inputRow)
 
+        // عند ظهور الكيبورد ينكمش الجذر (adjustResize) فيبقى صف الإدخال ظاهراً،
+        // ونمرّر لأسفل الرسائل تلقائياً.
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            v.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+            insets
+        }
+
         setContentView(root)
     }
 
