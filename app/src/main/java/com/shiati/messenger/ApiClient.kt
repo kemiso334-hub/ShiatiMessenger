@@ -15,16 +15,17 @@ object SessionStore {
     private const val KEY_TOKEN = "token"
     private const val KEY_USERNAME = "username"
     private const val KEY_BASE_URL = "server_url"
-    const val DEFAULT_BASE_URL = "http://127.0.0.1:8787"
+    const val DEFAULT_BASE_URL = "https://shiati-messenger.shiati-messenger.workers.dev"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun save(context: Context, token: String, username: String, baseUrl: String) {
+        // الخادم ثابت داخل التطبيق ولا يتغير بتعديل الحقل أو بيانات قديمة.
         prefs(context).edit()
             .putString(KEY_TOKEN, token)
             .putString(KEY_USERNAME, username)
-            .putString(KEY_BASE_URL, baseUrl.trimEnd('/'))
+            .putString(KEY_BASE_URL, DEFAULT_BASE_URL)
             .apply()
     }
 
@@ -34,10 +35,11 @@ object SessionStore {
 
     fun token(context: Context): String? = prefs(context).getString(KEY_TOKEN, null)
     fun username(context: Context): String? = prefs(context).getString(KEY_USERNAME, null)
-    fun baseUrl(context: Context): String =
-        (prefs(context).getString(KEY_BASE_URL, null) ?: DEFAULT_BASE_URL).trimEnd('/')
+    fun baseUrl(context: Context): String = DEFAULT_BASE_URL
 
-    fun isLoggedIn(context: Context): Boolean = !token(context).isNullOrEmpty()
+    fun isLoggedIn(context: Context): Boolean =
+        !token(context).isNullOrEmpty() &&
+            prefs(context).getString(KEY_BASE_URL, null) == DEFAULT_BASE_URL
 }
 
 data class Conversation(

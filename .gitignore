@@ -4,3 +4,4 @@ node_modules/
 *.db
 local.properties
 server/data.db
+.wrangler/

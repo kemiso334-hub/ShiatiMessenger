@@ -59,7 +59,9 @@ class LoginActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(28))
         })
 
-        serverField = field("عنوان الخادم (للمطور/الشبكة المحلية)", SessionStore.baseUrl(this))
+        serverField = field("عنوان الخادم (ثابت)", SessionStore.DEFAULT_BASE_URL).apply {
+            isEnabled = false
+        }
         root.addView(serverField)
         usernameField = field("اسم المستخدم", "")
         root.addView(usernameField)
@@ -156,7 +158,7 @@ class LoginActivity : AppCompatActivity() {
     }
 
     private fun submit(login: Boolean) {
-        val base = serverField.text.toString().trim().trimEnd('/')
+        val base = SessionStore.DEFAULT_BASE_URL
         val username = usernameField.text.toString().trim()
         val password = passwordField.text.toString()
         statusText.text = ""
@@ -189,7 +191,7 @@ class LoginActivity : AppCompatActivity() {
         loginBtn.isEnabled = !busy
         registerBtn.isEnabled = !busy
         loginBtn.text = if (busy) "جارٍ الاتصال..." else "تسجيل الدخول"
-        serverField.isEnabled = !busy
+        serverField.isEnabled = false
         usernameField.isEnabled = !busy
         passwordField.isEnabled = !busy
     }
