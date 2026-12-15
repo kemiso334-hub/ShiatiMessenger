@@ -376,6 +376,8 @@ object ApiClient {
                             "invalid_phone" -> "رقم هاتف غير صالح"
                             "email_taken" -> "هذا البريد مسجل مسبقاً"
                             "phone_taken" -> "هذا الرقم مسجل مسبقاً"
+                            "wrong_current_password" -> "كلمة المرور الحالية خاطئة"
+                            "password_too_short" -> "كلمة المرور قصيرة (6 أحرف على الأقل)"
                             "banned" -> "هذا الحساب محظور من المالك"
                             "email_or_phone_required" -> "التسجيل يتطلب بريداً إلكترونياً أو رقم هاتف"
                             "forbidden_admin" -> "لوحة المالك للمالك فقط"
@@ -461,6 +463,81 @@ object ApiClient {
         get(context, "/api/admin/groups/$groupId/messages?after=0&limit=200",
             onOk = { json -> onOk(parseMessages(json)) },
             onErr = onErr)
+    }
+
+    fun changePassword(context: Context, current: String, next: String,
+                       onOk: () -> Unit, onErr: (String) -> Unit) {
+        val payload = JSONObject()
+            .put("current_password", current)
+            .put("new_password", next)
+            .toString()
+        request("POST", SessionStore.baseUrl(context), "/api/change-password", payload, SessionStore.token(context),
+            onOk = { onOk() },
+            onErr = onErr)
+    }
+
+    // ---------- فحص التحديثات عبر GitHub Releases ----------
+
+    fun currentAppVersion(context: Context): String {
+        return try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.0"
+        } catch (e: Exception) {
+            "0.0"
+        }
+    }
+
+    fun isNewerVersion(latest: String, current: String): Boolean {
+        fun parts(v: String) = v.trim().trimStart('v', 'V').split('.').map { it.toIntOrNull() ?: 0 }
+        val a = parts(latest); val b = parts(current)
+        val n = maxOf(a.size, b.size)
+        for (i in 0 until n) {
+            val av = a.getOrElse(i) { 0 }; val bv = b.getOrElse(i) { 0 }
+            if (av != bv) return av > bv
+        }
+        return false
+    }
+
+    /** يجلب آخر إصدار منشور. onResult(version بلا v، رابط تحميل APK أو صفحة الإصدار) أو null عند الفشل. */
+    fun fetchLatestRelease(onResult: (Pair<String, String>?) -> Unit) {
+        try {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/kemiso334-hub/ShiatiMessenger/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "ShiatiMessenger")
+                .build()
+            client.newCall(req).enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    onResult(null)
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    try {
+                        val text = response.body?.string() ?: ""
+                        if (!response.isSuccessful) { onResult(null); return }
+                        val json = JSONObject(text)
+                        val tag = json.optString("tag_name").trim().trimStart('v', 'V')
+                        var downloadUrl = json.optString("html_url", "")
+                        val assets = json.optJSONArray("assets")
+                        if (assets != null) {
+                            for (i in 0 until assets.length()) {
+                                val a = assets.optJSONObject(i) ?: continue
+                                if (a.optString("name").lowercase().endsWith(".apk")) {
+                                    downloadUrl = a.optString("browser_download_url", downloadUrl)
+                                    break
+                                }
+                            }
+                        }
+                        if (tag.isEmpty() || downloadUrl.isEmpty()) onResult(null)
+                        else onResult(tag to downloadUrl)
+                    } catch (e: Exception) {
+                        onResult(null)
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            onResult(null)
+        }
     }
 
     fun wsUrl(context: Context): String {

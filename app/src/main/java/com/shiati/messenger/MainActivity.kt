@@ -31,6 +31,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var listContainer: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var myUsername: String
+    private var updateCheckedOnce = false
 
     private val wsListener = object : MessengerWs.Listener {
         override fun onNewMessage(message: ChatMessage) {
@@ -82,6 +83,7 @@ class MainActivity : AppCompatActivity() {
         MessengerWs.connect(this)
         syncConversations()
         syncGroups()
+        autoUpdateCheck()
     }
 
     override fun onPause() {
@@ -151,6 +153,18 @@ class MainActivity : AppCompatActivity() {
         }
         actions.addView(logoutBtn)
         root.addView(actions)
+
+        val accountRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, dp(8), 0, 0)
+            layoutParams = lp
+        }
+        accountRow.addView(actionButton("تغيير كلمة المرور") { showChangePasswordDialog() })
+        accountRow.addView(actionButton("التحقق من التحديث") { manualUpdateCheck() })
+        root.addView(accountRow)
 
         val scroll = ScrollView(this)
         listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -454,6 +468,89 @@ class MainActivity : AppCompatActivity() {
                 val intent = Intent(this, ChatActivity::class.java)
                 intent.putExtra("peer", peer)
                 startActivity(intent)
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun autoUpdateCheck() {
+        if (updateCheckedOnce) return
+        updateCheckedOnce = true
+        ApiClient.fetchLatestRelease { result ->
+            if (result != null && ApiClient.isNewerVersion(result.first, ApiClient.currentAppVersion(this))) {
+                runOnUiThread { showUpdateDialog(result.first, result.second) }
+            }
+        }
+    }
+
+    private fun manualUpdateCheck() {
+        Toast.makeText(this, "جارٍ فحص التحديثات...", Toast.LENGTH_SHORT).show()
+        ApiClient.fetchLatestRelease { result ->
+            runOnUiThread {
+                val current = ApiClient.currentAppVersion(this)
+                when {
+                    result == null -> Toast.makeText(this, "تعذر فحص التحديثات (لا اتصال؟)", Toast.LENGTH_LONG).show()
+                    ApiClient.isNewerVersion(result.first, current) -> showUpdateDialog(result.first, result.second)
+                    else -> Toast.makeText(this, "التطبيق محدث — آخر إصدار v$current", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun showUpdateDialog(latest: String, downloadUrl: String) {
+        val current = ApiClient.currentAppVersion(this)
+        AlertDialog.Builder(this)
+            .setTitle("يتوفر تحديث جديد v$latest")
+            .setMessage("لديك الإصدار v$current. حدّث الآن لتحصل على آخر إصدار.")
+            .setPositiveButton("تحديث الآن") { _, _ ->
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(downloadUrl))
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    Toast.makeText(this, "تعذر فتح صفحة التحميل", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("لاحقاً", null)
+            .show()
+    }
+
+    private fun showChangePasswordDialog() {
+        fun passwordField(hint: String): EditText = EditText(this).apply {
+            this.hint = hint
+            textSize = 17f
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val currentField = passwordField("كلمة المرور الحالية")
+        val newField = passwordField("كلمة المرور الجديدة (6 أحرف على الأقل)")
+        val confirmField = passwordField("تأكيد كلمة المرور الجديدة")
+        container.addView(currentField)
+        container.addView(newField)
+        container.addView(confirmField)
+        AlertDialog.Builder(this)
+            .setTitle("تغيير كلمة المرور")
+            .setView(container)
+            .setPositiveButton("تغيير") { _, _ ->
+                val current = currentField.text.toString()
+                val next = newField.text.toString()
+                val confirm = confirmField.text.toString()
+                when {
+                    next.length < 6 -> Toast.makeText(this, "كلمة المرور قصيرة (6 أحرف على الأقل)", Toast.LENGTH_LONG).show()
+                    next != confirm -> Toast.makeText(this, "التأكيد لا يطابق كلمة المرور الجديدة", Toast.LENGTH_LONG).show()
+                    else -> ApiClient.changePassword(this, current, next,
+                        onOk = {
+                            runOnUiThread {
+                                Toast.makeText(this, "تم تغيير كلمة المرور بنجاح", Toast.LENGTH_LONG).show()
+                            }
+                        },
+                        onErr = { msg ->
+                            runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+                        })
+                }
             }
             .setNegativeButton("إلغاء", null)
             .show()

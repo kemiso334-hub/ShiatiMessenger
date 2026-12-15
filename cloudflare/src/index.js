@@ -421,6 +421,22 @@ async function handle(request, env) {
     if (!me) return jsonResponse({ error: "unauthorized" }, 401);
     if (me.status === "banned") return jsonResponse({ error: "banned" }, 403);
 
+    // تغيير كلمة المرور (يتطلب كلمة المرور الحالية)
+    if (route === "/api/change-password" && request.method === "POST") {
+      let body = null;
+      try { body = await request.json(); } catch (e) {}
+      if (!body) return jsonResponse({ error: "invalid_json" }, 400);
+      const current = String(body.current_password || "");
+      const next = String(body.new_password || "");
+      if (!(await verifyPassword(current, me.salt, me.pass_hash))) {
+        return jsonResponse({ error: "wrong_current_password" }, 401);
+      }
+      if (next.length < 6) return jsonResponse({ error: "password_too_short" }, 400);
+      const { salt, hash } = await hashPassword(next);
+      await env.DB.prepare("UPDATE users SET pass_hash=?, salt=? WHERE id=?").bind(hash, salt, me.id).run();
+      return jsonResponse({ ok: true });
+    }
+
     // ---------- لوحة المالك (Owner) ----------
     if (route === "/api/admin/users" && request.method === "GET") {
       if (!(await isOwnerUser(env, me))) return jsonResponse({ error: "forbidden_admin" }, 403);

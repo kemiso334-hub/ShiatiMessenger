@@ -104,6 +104,16 @@ def main():
     s, r = call("POST", "/api/login", {"identifier": "owner@example.com", "password": "ownerpass"})
     check(s == 200 and r.get("role") == "owner", f"owner login role -> {r.get('role')}")
 
+    # change password: wrong current rejected, correct changes, old stops working
+    s, r = call("POST", "/api/change-password", {"current_password": "wrongpass", "new_password": "carolnew1"}, token=t_carol)
+    check(s == 401 and r.get("error") == "wrong_current_password", f"wrong current password rejected -> {s} {r}")
+    s, r = call("POST", "/api/change-password", {"current_password": "carolpass", "new_password": "carolnew1"}, token=t_carol)
+    check(s == 200 and r.get("ok") is True, f"change password ok -> {s} {r}")
+    s, r = call("POST", "/api/login", {"identifier": "carol@example.com", "password": "carolpass"})
+    check(s == 401, f"old password no longer works -> {s}")
+    s, r = call("POST", "/api/login", {"identifier": "carol@example.com", "password": "carolnew1"})
+    check(s == 200, f"new password works -> {s}")
+
     print("ALL ADMIN TESTS PASSED")
 
 if __name__ == "__main__":

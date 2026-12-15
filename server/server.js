@@ -402,6 +402,23 @@ const server = http.createServer((req, res) => {
   if (!me) return sendJson(res, 401, { error: 'unauthorized' });
   if (me.status === 'banned') return sendJson(res, 403, { error: 'banned' });
 
+  // تغيير كلمة المرور (يتطلب كلمة المرور الحالية)
+  if (route === '/api/change-password' && req.method === 'POST') {
+    readJson(req, (body) => {
+      if (!body) return sendJson(res, 400, { error: 'invalid_json' });
+      const current = String(body.current_password || '');
+      const next = String(body.new_password || '');
+      if (!verifyPassword(current, me.salt, me.pass_hash)) {
+        return sendJson(res, 401, { error: 'wrong_current_password' });
+      }
+      if (next.length < 6) return sendJson(res, 400, { error: 'password_too_short' });
+      const { salt, hash } = hashPassword(next);
+      db.prepare('UPDATE users SET pass_hash=?, salt=? WHERE id=?').run(hash, salt, me.id);
+      sendJson(res, 200, { ok: true });
+    });
+    return;
+  }
+
   // ---------- لوحة المالك (Owner) ----------
   if (route === '/api/admin/users' && req.method === 'GET') {
     if (!requireOwner(res, me)) return;
