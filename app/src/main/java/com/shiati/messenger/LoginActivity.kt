@@ -183,6 +183,8 @@ class LoginActivity : AppCompatActivity() {
             override fun onSuccess(token: String, savedUsername: String, role: String) {
                 runOnUiThread {
                     setBusy(false)
+                    // حذف القاعدة المشتركة القديمة (messenger.db) إن بقيت — الآن لكل حساب قاعدته الخاصة
+                    try { this@LoginActivity.deleteDatabase("messenger.db") } catch (ignored: Exception) {}
                     SessionStore.save(this@LoginActivity, token, savedUsername, base, role)
                     Toast.makeText(this@LoginActivity, "مرحباً $savedUsername", Toast.LENGTH_SHORT).show()
                     goToMain()

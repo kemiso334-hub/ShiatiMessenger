@@ -52,6 +52,7 @@ object MessengerWs {
     @Volatile var appInForeground: Boolean = false
 
     private var store: MessengerStore? = null
+    private var storeUser: String? = null
     private var appContext: Context? = null
     private val notifIdSeq = AtomicLong(5000)
 
@@ -59,7 +60,12 @@ object MessengerWs {
         val app = context.applicationContext
         appContext = app
         myUsername = SessionStore.username(app)
-        if (store == null) store = MessengerStore(app)
+        // لكل حساب مخزن منفصل: إن تغيّر الحساب أغلق مخزن السابق وافتح مخزن الجديد
+        if (store == null || storeUser != (myUsername ?: "")) {
+            try { store?.close() } catch (ignored: Exception) {}
+            store = MessengerStore(app)
+            storeUser = myUsername ?: ""
+        }
         shouldStayConnected = SessionStore.isLoggedIn(app)
         if (!shouldStayConnected) return
         if (socket != null) return

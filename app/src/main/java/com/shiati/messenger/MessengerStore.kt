@@ -9,9 +9,19 @@ import android.database.sqlite.SQLiteOpenHelper
  * تخزين محلي للرسائل والمحادثات والمجموعات (يبقى بعد إغلاق التطبيق وإعادة فتحه):
  * peers (آخر رسالة/غير مقروء/آخر معرّف خادم) وmessages (نسخة محلية كاملة)،
  * وgroups_cache/group_messages بنفس الفكرة لرسائل المجموعات.
+ *
+ * الخصوصية: قاعدة منفصلة لكل حساب على نفس الجهاز (messenger_<username>.db) —
+ * محادثات كل حساب لا تظهر لأي حساب آخر مهما تعددت الحسابات على الجهاز.
  */
+/** اسم ملف قاعدة حساب واحد: messenger_<username>.db (أو guest قبل الدخول). */
+fun messengerDbNameFor(context: Context): String {
+    val uname = SessionStore.username(context.applicationContext)
+    val safe = (uname ?: "guest").lowercase().replace(Regex("[^a-z0-9_]"), "_")
+    return "messenger_$safe.db"
+}
+
 class MessengerStore(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+    SQLiteOpenHelper(context.applicationContext, messengerDbNameFor(context), null, DB_VERSION) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -448,7 +458,7 @@ class MessengerStore(context: Context) :
     }
 
     companion object {
-        const val DB_NAME = "messenger.db"
+        const val DB_NAME = "messenger_legacy.db"
         const val DB_VERSION = 3
     }
 }

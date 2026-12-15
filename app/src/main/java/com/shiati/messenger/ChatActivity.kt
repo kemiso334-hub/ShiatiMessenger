@@ -252,14 +252,16 @@ class ChatActivity : AppCompatActivity() {
         root.addView(inputRow)
 
         // مع edge-to-edge (targetSdk 35) لا يكفي adjustResize وحده:
-        // نطبّق حشوة سفلية بحجم الكيبورد فيبقى صف الإدخال والإرسال ظاهرين فوقه دائماً،
-        // ونمرّر لأسفل الرسائل تلقائياً.
+        // الحشوة السفلية = الأكبر بين الكيبورد وشريط تنقل الجهاز، فلا يغطي الشريط
+        // زر الإرسال ولا لوحة الإيموجي أبداً، ونمرّر لأسفل الرسائل تلقائياً.
         root.setOnApplyWindowInsetsListener { v, insets ->
-            var imeBottom = 0
+            var bottomInset = 0
             if (android.os.Build.VERSION.SDK_INT >= 30) {
-                imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                val imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                val navBottom = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
+                bottomInset = maxOf(imeBottom, navBottom)
             }
-            v.setPadding(0, 0, 0, imeBottom)
+            v.setPadding(0, 0, 0, bottomInset)
             v.post { scrollView.fullScroll(View.FOCUS_DOWN) }
             insets
         }
