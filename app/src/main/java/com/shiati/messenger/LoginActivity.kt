@@ -63,7 +63,7 @@ class LoginActivity : AppCompatActivity() {
             isEnabled = false
         }
         root.addView(serverField)
-        usernameField = field("اسم المستخدم", "")
+        usernameField = field("اسم المستخدم أو البريد أو رقم الهاتف", "")
         root.addView(usernameField)
         passwordField = field("كلمة المرور", "").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -163,7 +163,7 @@ class LoginActivity : AppCompatActivity() {
         val password = passwordField.text.toString()
         statusText.text = ""
         if (base.isEmpty()) { statusText.text = "أدخل عنوان الخادم"; return }
-        if (username.length < 3) { statusText.text = "اسم المستخدم قصير (3 أحرف على الأقل)"; return }
+        if (username.length < 3) { statusText.text = "المعرّف قصير (3 أحرف على الأقل)"; return }
         if (password.length < 6) { statusText.text = "كلمة المرور قصيرة (6 أحرف على الأقل)"; return }
         setBusy(true)
         val cb = object : ApiClient.AuthCallback {

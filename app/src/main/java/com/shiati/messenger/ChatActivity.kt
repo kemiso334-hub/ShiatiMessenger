@@ -14,11 +14,16 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 
-/** محادثة فردية: عرض الرسائل (محلياً ثم مزامنة) وإرسال واستقبال فوري عبر WS. */
+/** محادثة فردية أو جماعية: عرض الرسائل (محلياً ثم مزامنة) وإرسال واستقبال فوري عبر WS. */
 class ChatActivity : AppCompatActivity() {
 
     private lateinit var store: MessengerStore
-    private lateinit var peer: String
+    private var peer: String = ""
+    private var groupId: Long = 0L
+    private var groupName: String = ""
+
+    private fun isGroup(): Boolean = groupId > 0L
+    private fun chatKey(): String = if (isGroup()) "group:$groupId" else "dm:$peer"
     private lateinit var myUsername: String
     private lateinit var messagesContainer: LinearLayout
     private lateinit var scrollView: ScrollView
@@ -35,8 +40,23 @@ class ChatActivity : AppCompatActivity() {
             }
         }
 
+        override fun onGroupMessage(message: ChatMessage) {
+            if (isGroup() && message.groupId == groupId) {
+                runOnUiThread {
+                    renderAll()
+                    if (message.from != myUsername) markReadNow()
+                }
+            }
+        }
+
         override fun onPeerRead(from: String) {
-            if (from == peer) runOnUiThread { renderAll() }
+            if (!isGroup() && from == peer) runOnUiThread { renderAll() }
+        }
+
+        override fun onGroupRead(groupId: Long, from: String) {
+            if (isGroup() && groupId == this@ChatActivity.groupId) {
+                runOnUiThread { renderAll() }
+            }
         }
 
         override fun onConnectionChanged(connected: Boolean) {
@@ -48,7 +68,10 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        peer = intent.getStringExtra("peer") ?: run {
+        groupId = intent.getLongExtra("groupId", 0L)
+        groupName = intent.getStringExtra("groupName") ?: ""
+        peer = intent.getStringExtra("peer") ?: ""
+        if (!isGroup() && peer.isEmpty()) {
             finish()
             return
         }
@@ -66,12 +89,16 @@ class ChatActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         MessengerWs.listener = wsListener
+        MessengerWs.appInForeground = true
+        MessengerWs.openChatKey = chatKey()
         MessengerWs.connect(this)
         syncFromServer()
     }
 
     override fun onPause() {
         super.onPause()
+        MessengerWs.appInForeground = false
+        if (MessengerWs.openChatKey == chatKey()) MessengerWs.openChatKey = null
         if (MessengerWs.listener === wsListener) MessengerWs.listener = null
     }
 
@@ -97,7 +124,7 @@ class ChatActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#0B6B44"))
         }
         header.addView(TextView(this).apply {
-            text = peer
+            text = if (isGroup()) groupName.ifEmpty { "مجموعة" } else peer
             textSize = 21f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -108,6 +135,15 @@ class ChatActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#BFE3CF"))
         }
         header.addView(statusText)
+        if (isGroup()) {
+            header.addView(TextView(this).apply {
+                text = "الأعضاء — اضغط هنا"
+                textSize = 13f
+                setTextColor(Color.parseColor("#BFE3CF"))
+                setPadding(0, dp(4), 0, 0)
+                setOnClickListener { showMembersDialog() }
+            })
+        }
         root.addView(header)
 
         scrollView = ScrollView(this)
@@ -172,7 +208,7 @@ class ChatActivity : AppCompatActivity() {
 
     private fun renderAll() {
         messagesContainer.removeAllViews()
-        val messages = store.messagesFor(peer)
+        val messages = if (isGroup()) store.groupMessagesFor(groupId) else store.messagesFor(peer)
         if (messages.isEmpty()) {
             messagesContainer.addView(TextView(this).apply {
                 text = "لا رسائل بعد. أرسل أول رسالة!"
@@ -210,6 +246,15 @@ class ChatActivity : AppCompatActivity() {
                 (background as GradientDrawable).setStroke(dp(1), Color.parseColor("#D8EADD"))
             }
         }
+        if (isGroup() && !mine) {
+            column.addView(TextView(this).apply {
+                text = m.from
+                textSize = 13f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor("#0B6B44"))
+                setPadding(0, 0, 0, dp(2))
+            })
+        }
         column.addView(TextView(this).apply {
             text = m.body
             textSize = 17f
@@ -232,22 +277,51 @@ class ChatActivity : AppCompatActivity() {
         val text = inputField.text.toString().trim()
         if (text.isEmpty()) return
         inputField.text.clear()
-        ApiClient.sendMessage(this, peer, text,
-            onOk = { msg ->
-                runOnUiThread {
-                    store.insertMessages(peer, listOf(msg), myUsername)
-                    renderAll()
-                }
-            },
-            onErr = { err ->
-                runOnUiThread {
-                    inputField.setText(text)
-                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
-                }
-            })
+        val onErr = { err: String ->
+            runOnUiThread {
+                inputField.setText(text)
+                Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+            }
+        }
+        if (isGroup()) {
+            ApiClient.sendGroupMessage(this, groupId, text,
+                onOk = { msg ->
+                    runOnUiThread {
+                        store.insertGroupMessages(groupId, listOf(msg), myUsername)
+                        renderAll()
+                    }
+                },
+                onErr = onErr)
+        } else {
+            ApiClient.sendMessage(this, peer, text,
+                onOk = { msg ->
+                    runOnUiThread {
+                        store.insertMessages(peer, listOf(msg), myUsername)
+                        renderAll()
+                    }
+                },
+                onErr = onErr)
+        }
     }
 
     private fun syncFromServer() {
+        if (isGroup()) {
+            val afterG = store.groupLastServerId(groupId)
+            ApiClient.fetchGroupMessages(this, groupId, afterG,
+                onOk = { list ->
+                    runOnUiThread {
+                        if (list.isNotEmpty()) {
+                            store.insertGroupMessages(groupId, list, myUsername)
+                            renderAll()
+                        }
+                        markReadNow()
+                    }
+                },
+                onErr = { err ->
+                    runOnUiThread { statusText.text = err }
+                })
+            return
+        }
         val after = store.lastServerId(peer)
         ApiClient.fetchMessages(this, peer, after,
             onOk = { list ->
@@ -265,10 +339,62 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun markReadNow() {
+        if (isGroup()) {
+            if (store.countGroupUnread(groupId, myUsername) == 0) return
+            store.markGroupIncomingRead(groupId, myUsername)
+            ApiClient.markGroupRead(this, groupId,
+                onOk = { runOnUiThread { renderAll() } },
+                onErr = {})
+            return
+        }
         if (store.countUnread(peer, myUsername) == 0) return
         store.markIncomingRead(peer, myUsername)
         ApiClient.markRead(this, peer,
             onOk = { runOnUiThread { renderAll() } },
             onErr = {})
+    }
+
+    private fun showMembersDialog() {
+        ApiClient.fetchGroupMembers(this, groupId,
+            onOk = { members ->
+                runOnUiThread {
+                    androidx.appcompat.app.AlertDialog.Builder(this)
+                        .setTitle("أعضاء المجموعة (${members.size})")
+                        .setMessage(if (members.isEmpty()) "لا أعضاء" else members.joinToString("\n"))
+                        .setPositiveButton("إضافة عضو") { _, _ -> showAddMemberDialog() }
+                        .setNegativeButton("إغلاق", null)
+                        .show()
+                }
+            },
+            onErr = { err ->
+                runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_LONG).show() }
+            })
+    }
+
+    private fun showAddMemberDialog() {
+        val input = EditText(this).apply {
+            hint = "اسم المستخدم أو البريد أو رقم الهاتف"
+            textSize = 17f
+            setSingleLine(true)
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("إضافة عضو")
+            .setView(input)
+            .setPositiveButton("إضافة") { _, _ ->
+                val identifier = input.text.toString().trim()
+                if (identifier.isEmpty()) return@setPositiveButton
+                ApiClient.addGroupMember(this, groupId, identifier,
+                    onOk = { members ->
+                        runOnUiThread {
+                            store.upsertGroup(GroupInfo(groupId, groupName.ifEmpty { "مجموعة" }, "", 0L, 0, members.size))
+                            Toast.makeText(this, "أُضيف العضو (${members.size} عضواً)", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onErr = { err ->
+                        runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_LONG).show() }
+                    })
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
     }
 }

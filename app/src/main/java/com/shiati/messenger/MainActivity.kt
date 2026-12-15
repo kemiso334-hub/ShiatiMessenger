@@ -1,7 +1,12 @@
 package com.shiati.messenger
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.os.Build
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
@@ -32,7 +37,15 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { renderConversations() }
         }
 
+        override fun onGroupMessage(message: ChatMessage) {
+            runOnUiThread { renderConversations() }
+        }
+
         override fun onPeerRead(peer: String) {
+            runOnUiThread { renderConversations() }
+        }
+
+        override fun onGroupRead(groupId: Long, from: String) {
             runOnUiThread { renderConversations() }
         }
 
@@ -52,6 +65,11 @@ class MainActivity : AppCompatActivity() {
         }
         myUsername = SessionStore.username(this) ?: ""
         store = MessengerStore(this)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 41)
+        }
         buildUi()
         renderConversations()
     }
@@ -59,12 +77,16 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         MessengerWs.listener = wsListener
+        MessengerWs.appInForeground = true
+        MessengerWs.openChatKey = null
         MessengerWs.connect(this)
         syncConversations()
+        syncGroups()
     }
 
     override fun onPause() {
         super.onPause()
+        MessengerWs.appInForeground = false
         if (MessengerWs.listener === wsListener) MessengerWs.listener = null
     }
 
@@ -113,6 +135,8 @@ class MainActivity : AppCompatActivity() {
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val searchBtn = actionButton("بحث عن مستخدم") { showSearchDialog() }
         actions.addView(searchBtn)
+        val groupBtn = actionButton("مجموعة جديدة") { showCreateGroupDialog() }
+        actions.addView(groupBtn)
         val logoutBtn = actionButton("تسجيل الخروج") {
             MessengerWs.disconnect()
             SessionStore.clear(this@MainActivity)
@@ -166,12 +190,24 @@ class MainActivity : AppCompatActivity() {
             })
     }
 
+    private fun syncGroups() {
+        ApiClient.fetchGroups(this,
+            onOk = { list ->
+                runOnUiThread {
+                    for (g in list) store.upsertGroup(g)
+                    renderConversations()
+                }
+            },
+            onErr = {})
+    }
+
     private fun renderConversations() {
         listContainer.removeAllViews()
         val peers = store.peers()
-        if (peers.isEmpty()) {
+        val groups = store.groups()
+        if (peers.isEmpty() && groups.isEmpty()) {
             listContainer.addView(TextView(this).apply {
-                text = "لا محادثات بعد.\nابحث عن مستخدم لبدء محادثة."
+                text = "لا محادثات بعد.\nابحث عن مستخدم أو أنشئ مجموعة لبدء المحادثة."
                 textSize = 16f
                 gravity = Gravity.CENTER
                 setPadding(0, dp(32), 0, 0)
@@ -179,9 +215,132 @@ class MainActivity : AppCompatActivity() {
             })
             return
         }
-        for (conv in peers) {
-            listContainer.addView(conversationRow(conv))
+        // دمج المحادثات الفردية والمجموعات مرتبة زمنياً
+        val merged = ArrayList<Pair<Long, View>>()
+        for (conv in peers) merged.add(conv.lastAt to conversationRow(conv))
+        for (g in groups) merged.add(g.lastAt to groupRow(g))
+        merged.sortByDescending { it.first }
+        for ((_, row) in merged) listContainer.addView(row)
+    }
+
+    private fun groupRow(g: GroupInfo): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundedBg(Color.parseColor("#EAF4EE"), Color.parseColor("#BFE3CF"), 14)
+            setOnClickListener {
+                val intent = Intent(this@MainActivity, ChatActivity::class.java)
+                intent.putExtra("groupId", g.id)
+                intent.putExtra("groupName", g.name)
+                startActivity(intent)
+            }
         }
+        val lp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        lp.setMargins(0, 0, 0, dp(8))
+        row.layoutParams = lp
+
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(TextView(this).apply {
+            text = g.name
+            textSize = 18f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#14231B"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        texts.addView(TextView(this).apply {
+            text = if (g.lastBody.isEmpty()) "مجموعة · ${g.memberCount} عضو" else "${g.memberCount} عضو · ${g.lastBody}"
+            textSize = 14f
+            setTextColor(Color.parseColor("#64796B"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        row.addView(texts)
+
+        row.addView(TextView(this).apply {
+            text = formatTime(g.lastAt)
+            textSize = 12f
+            setTextColor(Color.parseColor("#64796B"))
+            setPadding(dp(8), 0, 0, 0)
+        })
+
+        if (g.unread > 0) {
+            row.addView(TextView(this).apply {
+                text = g.unread.toString()
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#0B6B44"))
+                }
+                val sz = dp(26)
+                layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                    setMargins(dp(8), 0, 0, 0)
+                }
+            })
+        }
+        return row
+    }
+
+    private fun showCreateGroupDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val nameInput = EditText(this).apply {
+            hint = "اسم المجموعة"
+            textSize = 17f
+            setSingleLine(true)
+        }
+        container.addView(nameInput)
+        val membersInput = EditText(this).apply {
+            hint = "الأعضاء: أسماء مستخدمين مفصولة بفاصلة"
+            textSize = 17f
+            setSingleLine(false)
+            maxLines = 3
+        }
+        container.addView(membersInput)
+        AlertDialog.Builder(this)
+            .setTitle("مجموعة جديدة")
+            .setView(container)
+            .setPositiveButton("إنشاء") { _, _ ->
+                val name = nameInput.text.toString().trim()
+                val members = membersInput.text.toString()
+                    .split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                if (name.isEmpty()) {
+                    Toast.makeText(this, "أدخل اسم المجموعة", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (members.isEmpty()) {
+                    Toast.makeText(this, "أضف عضواً واحداً على الأقل", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                ApiClient.createGroup(this, name, members,
+                    onOk = { gid, gname ->
+                        runOnUiThread {
+                            store.upsertGroup(
+                                GroupInfo(gid, gname, "", System.currentTimeMillis(), 0, members.size + 1)
+                            )
+                            renderConversations()
+                            val intent = Intent(this@MainActivity, ChatActivity::class.java)
+                            intent.putExtra("groupId", gid)
+                            intent.putExtra("groupName", gname)
+                            startActivity(intent)
+                        }
+                    },
+                    onErr = { msg ->
+                        runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+                    })
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
     }
 
     private fun conversationRow(conv: Conversation): View {

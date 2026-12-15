@@ -49,16 +49,27 @@ data class Conversation(
     val unread: Int
 )
 
+data class GroupInfo(
+    val id: Long,
+    val name: String,
+    val lastBody: String,
+    val lastAt: Long,
+    val unread: Int,
+    val memberCount: Int
+)
+
 data class ChatMessage(
     val id: Long,
     val from: String,
     val to: String,
     val body: String,
     val createdAt: Long,
-    val read: Boolean
+    val read: Boolean,
+    val groupId: Long? = null,
+    val groupName: String? = null
 )
 
-/** عميل API: مصادقة ومحادثات ورسائل عبر OkHttp مع ردات JSON. */
+/** عميل API: مصادقة ومحادثات ومجموعات ورسائل عبر OkHttp مع ردات JSON. */
 object ApiClient {
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -72,16 +83,20 @@ object ApiClient {
         fun onError(message: String)
     }
 
-    fun register(baseUrl: String, username: String, password: String, cb: AuthCallback) {
-        postAuth(baseUrl, "/api/register", username, password, cb)
+    fun register(baseUrl: String, identifier: String, password: String, cb: AuthCallback) {
+        postAuth(baseUrl, "/api/register", identifier, password, cb)
     }
 
-    fun login(baseUrl: String, username: String, password: String, cb: AuthCallback) {
-        postAuth(baseUrl, "/api/login", username, password, cb)
+    fun login(baseUrl: String, identifier: String, password: String, cb: AuthCallback) {
+        postAuth(baseUrl, "/api/login", identifier, password, cb)
     }
 
-    private fun postAuth(baseUrl: String, path: String, username: String, password: String, cb: AuthCallback) {
-        val body = JSONObject().put("username", username).put("password", password).toString()
+    private fun postAuth(baseUrl: String, path: String, identifier: String, password: String, cb: AuthCallback) {
+        val body = JSONObject()
+            .put("identifier", identifier)
+            .put("username", identifier)
+            .put("password", password)
+            .toString()
         request("POST", baseUrl, path, body, null,
             onOk = { json ->
                 try {
@@ -100,8 +115,12 @@ object ApiClient {
             onOk = { json ->
                 val arr = json.optJSONArray("users") ?: JSONArray()
                 val out = ArrayList<String>()
-                for (i in 0 until arr.length()) out.add(arr.optJSONObject(i)?.optString("username") ?: "")
-                onOk(out.filter { it.isNotEmpty() })
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val u = o.optString("username")
+                    if (u.isNotEmpty()) out.add(u)
+                }
+                onOk(out)
             },
             onErr = onErr)
     }
@@ -158,6 +177,110 @@ object ApiClient {
             onErr = onErr)
     }
 
+    // ---------- المجموعات ----------
+
+    fun fetchGroups(context: Context,
+                    onOk: (List<GroupInfo>) -> Unit, onErr: (String) -> Unit) {
+        get(context, "/api/groups",
+            onOk = { json ->
+                val arr = json.optJSONArray("groups") ?: JSONArray()
+                val out = ArrayList<GroupInfo>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    out.add(
+                        GroupInfo(
+                            id = o.optLong("id"),
+                            name = o.optString("name"),
+                            lastBody = if (o.isNull("last_body")) "" else o.optString("last_body"),
+                            lastAt = o.optLong("last_at"),
+                            unread = o.optInt("unread"),
+                            memberCount = o.optInt("member_count")
+                        )
+                    )
+                }
+                onOk(out)
+            },
+            onErr = onErr)
+    }
+
+    fun createGroup(context: Context, name: String, members: List<String>,
+                    onOk: (Long, String) -> Unit, onErr: (String) -> Unit) {
+        val payload = JSONObject()
+            .put("name", name)
+            .put("members", JSONArray(members))
+            .toString()
+        request("POST", SessionStore.baseUrl(context), "/api/groups", payload, SessionStore.token(context),
+            onOk = { json ->
+                try {
+                    onOk(json.getLong("id"), json.getString("name"))
+                } catch (e: Exception) {
+                    onErr("رد غير صالح من الخادم")
+                }
+            },
+            onErr = onErr)
+    }
+
+    fun fetchGroupMembers(context: Context, groupId: Long,
+                          onOk: (List<String>) -> Unit, onErr: (String) -> Unit) {
+        get(context, "/api/groups/$groupId/members",
+            onOk = { json ->
+                val arr = json.optJSONArray("members") ?: JSONArray()
+                val out = ArrayList<String>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val u = o.optString("username")
+                    if (u.isNotEmpty()) out.add(u)
+                }
+                onOk(out)
+            },
+            onErr = onErr)
+    }
+
+    fun addGroupMember(context: Context, groupId: Long, username: String,
+                       onOk: (List<String>) -> Unit, onErr: (String) -> Unit) {
+        val payload = JSONObject().put("username", username).toString()
+        request("POST", SessionStore.baseUrl(context), "/api/groups/$groupId/members", payload, SessionStore.token(context),
+            onOk = { json ->
+                val arr = json.optJSONArray("members") ?: JSONArray()
+                val out = ArrayList<String>()
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i)
+                    if (u.isNotEmpty()) out.add(u)
+                }
+                onOk(out)
+            },
+            onErr = onErr)
+    }
+
+    fun fetchGroupMessages(context: Context, groupId: Long, afterId: Long,
+                           onOk: (List<ChatMessage>) -> Unit, onErr: (String) -> Unit) {
+        get(context, "/api/groups/$groupId/messages?after=$afterId&limit=200",
+            onOk = { json -> onOk(parseMessages(json)) },
+            onErr = onErr)
+    }
+
+    fun sendGroupMessage(context: Context, groupId: Long, body: String,
+                         onOk: (ChatMessage) -> Unit, onErr: (String) -> Unit) {
+        val payload = JSONObject().put("body", body).toString()
+        request("POST", SessionStore.baseUrl(context), "/api/groups/$groupId/messages", payload, SessionStore.token(context),
+            onOk = { json ->
+                try {
+                    onOk(parseMessage(json))
+                } catch (e: Exception) {
+                    onErr("رد غير صالح من الخادم")
+                }
+            },
+            onErr = onErr)
+    }
+
+    fun markGroupRead(context: Context, groupId: Long,
+                      onOk: () -> Unit, onErr: (String) -> Unit) {
+        val payload = JSONObject().toString()
+        request("POST", SessionStore.baseUrl(context), "/api/groups/$groupId/read", payload, SessionStore.token(context),
+            onOk = { onOk() },
+            onErr = onErr)
+    }
+
     private fun parseMessages(json: JSONObject): List<ChatMessage> {
         val arr = json.optJSONArray("messages") ?: JSONArray()
         val out = ArrayList<ChatMessage>()
@@ -169,13 +292,16 @@ object ApiClient {
     }
 
     private fun parseMessage(o: JSONObject): ChatMessage {
+        val gid = if (o.has("groupId") && !o.isNull("groupId")) o.optLong("groupId") else null
         return ChatMessage(
             id = o.optLong("id"),
             from = o.optString("from"),
             to = o.optString("to"),
             body = o.optString("body"),
             createdAt = o.optLong("created_at"),
-            read = o.optBoolean("read")
+            read = o.optBoolean("read"),
+            groupId = gid,
+            groupName = if (o.has("groupName") && !o.isNull("groupName")) o.optString("groupName") else null
         )
     }
 
@@ -213,6 +339,14 @@ object ApiClient {
                             "invalid_message" -> "رسالة غير صالحة"
                             "message_too_long" -> "الرسالة طويلة جداً"
                             "cannot_message_self" -> "لا يمكنك مراسلة نفسك"
+                            "invalid_username" -> "اسم مستخدم غير صالح (3–20 حرفاً أو رقماً أو شرطة سفلية)"
+                            "invalid_email" -> "بريد إلكتروني غير صالح"
+                            "invalid_phone" -> "رقم هاتف غير صالح"
+                            "email_taken" -> "هذا البريد مسجل مسبقاً"
+                            "phone_taken" -> "هذا الرقم مسجل مسبقاً"
+                            "group_not_found" -> "المجموعة غير موجودة"
+                            "not_group_member" -> "لست عضواً في هذه المجموعة"
+                            "invalid_group_name" -> "اسم مجموعة غير صالح"
                             else -> "خطأ من الخادم (رمز " + response.code + ")"
                         }
                     )

@@ -6,8 +6,9 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
 /**
- * تخزين محلي للرسائل والمحادثات (يبقى بعد إغلاق التطبيق وإعادة فتحه):
- * peers (آخر رسالة/غير مقروء/آخر معرّف خادم) وmessages (نسخة محلية كاملة).
+ * تخزين محلي للرسائل والمحادثات والمجموعات (يبقى بعد إغلاق التطبيق وإعادة فتحه):
+ * peers (آخر رسالة/غير مقروء/آخر معرّف خادم) وmessages (نسخة محلية كاملة)،
+ * وgroups_cache/group_messages بنفس الفكرة لرسائل المجموعات.
  */
 class MessengerStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
@@ -31,12 +32,37 @@ class MessengerStore(context: Context) :
                 "is_read INTEGER NOT NULL DEFAULT 0)"
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_peer ON messages(peer, server_id)")
+        createGroupTables(db)
+    }
+
+    private fun createGroupTables(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS groups_cache (" +
+                "id INTEGER PRIMARY KEY," +
+                "name TEXT NOT NULL," +
+                "last_body TEXT NOT NULL DEFAULT ''," +
+                "last_at INTEGER NOT NULL DEFAULT 0," +
+                "unread INTEGER NOT NULL DEFAULT 0," +
+                "last_server_id INTEGER NOT NULL DEFAULT 0," +
+                "member_count INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS group_messages (" +
+                "server_id INTEGER PRIMARY KEY," +
+                "group_id INTEGER NOT NULL," +
+                "from_user TEXT NOT NULL," +
+                "body TEXT NOT NULL," +
+                "created_at INTEGER NOT NULL," +
+                "is_read INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_group_messages ON group_messages(group_id, server_id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS messages")
-        db.execSQL("DROP TABLE IF EXISTS peers")
-        onCreate(db)
+        if (oldVersion < 2) {
+            // ترقية تحفظ كل المحادثات الفردية الموجودة
+            createGroupTables(db)
+        }
     }
 
     fun upsertPeer(c: Conversation) {
@@ -105,7 +131,6 @@ class MessengerStore(context: Context) :
                 db.insertWithOnConflict("messages", null, v, SQLiteDatabase.CONFLICT_REPLACE)
                 if (m.id > maxId) maxId = m.id
             }
-            // تحديث ملخص النظير من آخر رسائل الدفعة نفسها
             val last = messages.last()
             val unread = countUnread(peer, myUsername)
             val pv = ContentValues().apply {
@@ -179,8 +204,163 @@ class MessengerStore(context: Context) :
         )
     }
 
+    // ---------- المجموعات ----------
+
+    fun upsertGroup(g: GroupInfo) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val existing = db.rawQuery(
+                "SELECT last_server_id FROM groups_cache WHERE id=?",
+                arrayOf(g.id.toString())
+            ).use { cur -> if (cur.moveToFirst()) cur.getLong(0) else 0L }
+            val v = ContentValues().apply {
+                put("id", g.id)
+                put("name", g.name)
+                put("last_body", g.lastBody)
+                put("last_at", g.lastAt)
+                put("unread", g.unread)
+                put("last_server_id", existing)
+                put("member_count", g.memberCount)
+            }
+            db.insertWithOnConflict("groups_cache", null, v, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun groups(): List<GroupInfo> {
+        val out = ArrayList<GroupInfo>()
+        readableDatabase.rawQuery(
+            "SELECT id,name,last_body,last_at,unread,member_count FROM groups_cache ORDER BY last_at DESC, id DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    GroupInfo(
+                        id = c.getLong(0),
+                        name = c.getString(1) ?: "",
+                        lastBody = c.getString(2) ?: "",
+                        lastAt = c.getLong(3),
+                        unread = c.getInt(4),
+                        memberCount = c.getInt(5)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun groupLastServerId(groupId: Long): Long {
+        readableDatabase.rawQuery(
+            "SELECT last_server_id FROM groups_cache WHERE id=?", arrayOf(groupId.toString())
+        ).use { c -> return if (c.moveToFirst()) c.getLong(0) else 0L }
+    }
+
+    fun insertGroupMessages(groupId: Long, messages: List<ChatMessage>, myUsername: String) {
+        if (messages.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var maxId = groupLastServerId(groupId)
+            for (m in messages) {
+                val v = ContentValues().apply {
+                    put("server_id", m.id)
+                    put("group_id", groupId)
+                    put("from_user", m.from)
+                    put("body", m.body)
+                    put("created_at", m.createdAt)
+                    put("is_read", if (m.read) 1 else 0)
+                }
+                db.insertWithOnConflict("group_messages", null, v, SQLiteDatabase.CONFLICT_REPLACE)
+                if (m.id > maxId) maxId = m.id
+            }
+            val last = messages.last()
+            val unread = countGroupUnread(groupId, myUsername)
+            val pv = ContentValues().apply {
+                put("id", groupId)
+                put("name", last.groupName ?: "")
+                put("last_body", last.body)
+                put("last_at", last.createdAt)
+                put("unread", unread)
+                put("last_server_id", maxId)
+            }
+            // الحفاظ على الاسم الحالي إن جاءت الرسالة بلا اسم مجموعة
+            val existingName = db.rawQuery(
+                "SELECT name,member_count FROM groups_cache WHERE id=?", arrayOf(groupId.toString())
+            ).use { cur ->
+                if (cur.moveToFirst()) Pair(cur.getString(0) ?: "", cur.getInt(1)) else Pair("", 0)
+            }
+            if (pv.getAsString("name").isNullOrEmpty()) pv.put("name", existingName.first)
+            pv.put("member_count", existingName.second)
+            db.insertWithOnConflict("groups_cache", null, pv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun groupMessagesFor(groupId: Long, limit: Int = 500): List<ChatMessage> {
+        val out = ArrayList<ChatMessage>()
+        readableDatabase.rawQuery(
+            "SELECT server_id,from_user,body,created_at,is_read FROM group_messages WHERE group_id=? ORDER BY server_id ASC LIMIT ?",
+            arrayOf(groupId.toString(), limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    ChatMessage(
+                        id = c.getLong(0),
+                        from = c.getString(1) ?: "",
+                        to = "",
+                        body = c.getString(2) ?: "",
+                        createdAt = c.getLong(3),
+                        read = c.getInt(4) != 0,
+                        groupId = groupId
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun countGroupUnread(groupId: Long, myUsername: String): Int {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM group_messages WHERE group_id=? AND from_user!=? AND is_read=0",
+            arrayOf(groupId.toString(), myUsername)
+        ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
+    }
+
+    fun markGroupIncomingRead(groupId: Long, myUsername: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val v = ContentValues().apply { put("is_read", 1) }
+            db.update(
+                "group_messages", v,
+                "group_id=? AND from_user!=? AND is_read=0",
+                arrayOf(groupId.toString(), myUsername)
+            )
+            val pv = ContentValues().apply { put("unread", 0) }
+            db.update("groups_cache", pv, "id=?", arrayOf(groupId.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun markGroupOutgoingRead(groupId: Long, myUsername: String) {
+        val db = writableDatabase
+        val v = ContentValues().apply { put("is_read", 1) }
+        db.update(
+            "group_messages", v,
+            "group_id=? AND from_user=?",
+            arrayOf(groupId.toString(), myUsername)
+        )
+    }
+
     companion object {
         const val DB_NAME = "messenger.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
     }
 }
