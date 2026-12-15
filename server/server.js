@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS group_members (
   group_id INTEGER NOT NULL REFERENCES groups(id),
   user_id INTEGER NOT NULL REFERENCES users(id),
   joined_at INTEGER NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member',
   PRIMARY KEY(group_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS group_reads (
@@ -81,6 +82,9 @@ ensureColumn('users', 'contact_verified', 'contact_verified INTEGER NOT NULL DEF
 // التحقق = بريد/هاتف بصيغة صحيحة ومتفرد عند التسجيل: الحسابات ذات البريد/الهاتف موثقة
 try { db.exec('UPDATE users SET contact_verified=1 WHERE (email IS NOT NULL OR phone IS NOT NULL) AND contact_verified=0'); } catch (e) {}
 ensureColumn('messages', 'group_id', 'group_id INTEGER');
+ensureColumn('group_members', 'role', "role TEXT NOT NULL DEFAULT 'member'");
+// ترحيل الأدوار: منشئ كل مجموعة حالية يصبح مالكها
+try { db.exec("UPDATE group_members SET role='owner' WHERE role='member' AND EXISTS (SELECT 1 FROM groups g WHERE g.id=group_members.group_id AND g.created_by=group_members.user_id)"); } catch (e) {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)'); } catch (e) {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)'); } catch (e) {}
 
@@ -266,9 +270,17 @@ function getGroupOr404(res, groupId, me) {
 }
 function groupMembers(groupId) {
   return db.prepare(`
-    SELECT u.id, u.username, u.email, u.phone FROM group_members gm
+    SELECT u.id, u.username, u.email, u.phone, gm.role AS role FROM group_members gm
     JOIN users u ON u.id = gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at ASC
   `).all(groupId);
+}
+function memberRole(groupId, userId) {
+  const row = db.prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?').get(groupId, userId);
+  return row ? (row.role || 'member') : null;
+}
+function pushToGroup(groupId, obj, excludeId) {
+  const ids = groupMembers(groupId).filter((u) => u.id !== excludeId).map((u) => u.id);
+  pushToUsers(ids, obj);
 }
 function groupReadMap(groupId) {
   const rows = db.prepare('SELECT user_id, last_read_id FROM group_reads WHERE group_id=?').all(groupId);
@@ -516,7 +528,8 @@ const server = http.createServer((req, res) => {
   }
 
   // ---------- المجموعات ----------
-  const groupMatch = /^\/api\/groups(?:\/(\d+))?(?:\/(members|messages|read))?$/.exec(route);
+  const groupMatch = /^\/api\/groups(?:\/(\d+))?(?:\/([a-z-]+))?$/.exec(route);
+  const groupMsgDeleteMatch = /^\/api\/groups\/(\d+)\/messages\/(\d+)\/(delete)$/.exec(route);
 
   if (route === '/api/groups' && req.method === 'POST') {
     readJson(req, (body) => {
@@ -537,9 +550,9 @@ const server = http.createServer((req, res) => {
       try {
         const info = db.prepare('INSERT INTO groups(name, created_by, created_at) VALUES(?,?,?)').run(name, me.id, now);
         gid = Number(info.lastInsertRowid);
-        const ins = db.prepare('INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at) VALUES(?,?,?)');
-        ins.run(gid, me.id, now);
-        for (const uid of memberIds) ins.run(gid, uid, now);
+        const ins = db.prepare('INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at, role) VALUES(?,?,?,?)');
+        ins.run(gid, me.id, now, 'owner');
+        for (const uid of memberIds) ins.run(gid, uid, now, 'member');
         db.exec('COMMIT');
       } catch (e) {
         try { db.exec('ROLLBACK'); } catch (ignored) {}
@@ -552,7 +565,7 @@ const server = http.createServer((req, res) => {
 
   if (route === '/api/groups' && req.method === 'GET') {
     const rows = db.prepare(`
-      SELECT g.id, g.name,
+      SELECT g.id, g.name, gm.role AS my_role,
              (SELECT body FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_body,
              (SELECT created_at FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_at,
              (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) AS member_count,
@@ -564,9 +577,28 @@ const server = http.createServer((req, res) => {
     return sendJson(res, 200, {
       groups: rows.map((g) => ({
         id: g.id, name: g.name, last_body: g.last_body, last_at: g.last_at,
-        unread: g.unread, member_count: g.member_count,
+        unread: g.unread, member_count: g.member_count, my_role: g.my_role || 'member',
       })),
     });
+  }
+
+  // حذف رسالة مجموعة: المالك/الوكيل/المشرف يحذف الكل، العضو رسائله فقط
+  if (groupMsgDeleteMatch && req.method === 'POST') {
+    const groupId = parseInt(groupMsgDeleteMatch[1], 10);
+    const messageId = parseInt(groupMsgDeleteMatch[2], 10);
+    readJson(req, () => {
+      const group = getGroupOr404(res, groupId, me);
+      if (!group) return;
+      const msg = db.prepare('SELECT * FROM messages WHERE id=? AND group_id=?').get(messageId, groupId);
+      if (!msg) return sendJson(res, 404, { error: 'message_not_found' });
+      const aRole = memberRole(groupId, me.id);
+      const privileged = aRole === 'owner' || aRole === 'deputy' || aRole === 'moderator';
+      if (!privileged && msg.sender_id !== me.id) return sendJson(res, 403, { error: 'forbidden_role' });
+      db.prepare('DELETE FROM messages WHERE id=?').run(messageId);
+      pushToGroup(groupId, { type: 'group_message_deleted', groupId, messageId });
+      sendJson(res, 200, { ok: true });
+    });
+    return;
   }
 
   if (groupMatch && groupMatch[1]) {
@@ -632,6 +664,104 @@ const server = http.createServer((req, res) => {
         const message = groupMessageJson(row, group, me, groupReadMap(groupId), members.map((u) => u.id));
         pushToUsers(members.filter((u) => u.id !== me.id).map((u) => u.id), { type: 'message', message });
         sendJson(res, 201, message);
+      });
+      return;
+    }
+
+    if (sub === 'role' && req.method === 'POST') {
+      readJson(req, (body) => {
+        if (!body) return sendJson(res, 400, { error: 'invalid_json' });
+        const group = getGroupOr404(res, groupId, me);
+        if (!group) return;
+        const newRole = String(body.role || '').trim();
+        if (!['deputy', 'moderator', 'member'].includes(newRole)) return sendJson(res, 400, { error: 'invalid_role' });
+        const target = findUserByIdentifier(String(body.username || '').trim());
+        if (!target) return sendJson(res, 404, { error: 'user_not_found' });
+        const tRole = memberRole(groupId, target.id);
+        if (!tRole) return sendJson(res, 404, { error: 'target_not_member' });
+        const aRole = memberRole(groupId, me.id);
+        if (tRole === 'owner') return sendJson(res, 403, { error: 'cannot_change_owner_role' });
+        if (newRole === 'deputy') {
+          if (aRole !== 'owner') return sendJson(res, 403, { error: 'forbidden_role' });
+          // وكيل واحد فقط: السابق يصبح مشرفاً
+          db.prepare("UPDATE group_members SET role='moderator' WHERE group_id=? AND role='deputy'").run(groupId);
+        } else {
+          if (aRole !== 'owner' && aRole !== 'deputy') return sendJson(res, 403, { error: 'forbidden_role' });
+          if (tRole === 'deputy' && aRole !== 'owner') return sendJson(res, 403, { error: 'forbidden_role' });
+        }
+        db.prepare('UPDATE group_members SET role=? WHERE group_id=? AND user_id=?').run(newRole, groupId, target.id);
+        pushToGroup(groupId, { type: 'group_role_changed', groupId, username: target.username, role: newRole });
+        sendJson(res, 200, { ok: true, username: target.username, role: newRole });
+      });
+      return;
+    }
+
+    if (sub === 'transfer-owner' && req.method === 'POST') {
+      readJson(req, (body) => {
+        if (!body) return sendJson(res, 400, { error: 'invalid_json' });
+        const group = getGroupOr404(res, groupId, me);
+        if (!group) return;
+        if (memberRole(groupId, me.id) !== 'owner') return sendJson(res, 403, { error: 'not_group_owner' });
+        const target = findUserByIdentifier(String(body.username || '').trim());
+        if (!target) return sendJson(res, 404, { error: 'user_not_found' });
+        if (target.id === me.id) return sendJson(res, 400, { error: 'invalid_role' });
+        if (!memberRole(groupId, target.id)) return sendJson(res, 404, { error: 'target_not_member' });
+        db.prepare("UPDATE group_members SET role='moderator' WHERE group_id=? AND role='deputy'").run(groupId);
+        db.prepare("UPDATE group_members SET role='deputy' WHERE group_id=? AND user_id=?").run(groupId, me.id);
+        db.prepare("UPDATE group_members SET role='owner' WHERE group_id=? AND user_id=?").run(groupId, target.id);
+        db.prepare('UPDATE groups SET created_by=? WHERE id=?').run(target.id, groupId);
+        pushToGroup(groupId, { type: 'group_owner_transferred', groupId, from: me.username, to: target.username });
+        sendJson(res, 200, { ok: true, owner: target.username });
+      });
+      return;
+    }
+
+    if (sub === 'remove-member' && req.method === 'POST') {
+      readJson(req, (body) => {
+        if (!body) return sendJson(res, 400, { error: 'invalid_json' });
+        const group = getGroupOr404(res, groupId, me);
+        if (!group) return;
+        const target = findUserByIdentifier(String(body.username || '').trim());
+        if (!target) return sendJson(res, 404, { error: 'user_not_found' });
+        const tRole = memberRole(groupId, target.id);
+        if (!tRole) return sendJson(res, 404, { error: 'target_not_member' });
+        const aRole = memberRole(groupId, me.id);
+        if (tRole === 'owner') return sendJson(res, 403, { error: 'cannot_remove_owner' });
+        const allowed = aRole === 'owner' || aRole === 'deputy' || (aRole === 'moderator' && tRole === 'member');
+        if (!allowed) return sendJson(res, 403, { error: 'forbidden_role' });
+        db.prepare('DELETE FROM group_members WHERE group_id=? AND user_id=?').run(groupId, target.id);
+        db.prepare('DELETE FROM group_reads WHERE group_id=? AND user_id=?').run(groupId, target.id);
+        pushToGroup(groupId, { type: 'group_member_removed', groupId, username: target.username });
+        sendJson(res, 200, { ok: true });
+      });
+      return;
+    }
+
+    if (sub === 'leave' && req.method === 'POST') {
+      readJson(req, () => {
+        const group = getGroupOr404(res, groupId, me);
+        if (!group) return;
+        if (memberRole(groupId, me.id) === 'owner') return sendJson(res, 400, { error: 'owner_cannot_leave' });
+        db.prepare('DELETE FROM group_members WHERE group_id=? AND user_id=?').run(groupId, me.id);
+        db.prepare('DELETE FROM group_reads WHERE group_id=? AND user_id=?').run(groupId, me.id);
+        pushToGroup(groupId, { type: 'group_member_removed', groupId, username: me.username, left: true }, me.id);
+        sendJson(res, 200, { ok: true });
+      });
+      return;
+    }
+
+    if (sub === 'delete' && req.method === 'POST') {
+      readJson(req, () => {
+        const group = getGroupOr404(res, groupId, me);
+        if (!group) return;
+        const aRole = memberRole(groupId, me.id);
+        if (aRole !== 'owner' && aRole !== 'deputy') return sendJson(res, 403, { error: 'forbidden_role' });
+        pushToGroup(groupId, { type: 'group_deleted', groupId });
+        db.prepare('DELETE FROM messages WHERE group_id=?').run(groupId);
+        db.prepare('DELETE FROM group_members WHERE group_id=?').run(groupId);
+        db.prepare('DELETE FROM group_reads WHERE group_id=?').run(groupId);
+        db.prepare('DELETE FROM groups WHERE id=?').run(groupId);
+        sendJson(res, 200, { ok: true });
       });
       return;
     }

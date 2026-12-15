@@ -44,7 +44,8 @@ class MessengerStore(context: Context) :
                 "last_at INTEGER NOT NULL DEFAULT 0," +
                 "unread INTEGER NOT NULL DEFAULT 0," +
                 "last_server_id INTEGER NOT NULL DEFAULT 0," +
-                "member_count INTEGER NOT NULL DEFAULT 0)"
+                "member_count INTEGER NOT NULL DEFAULT 0," +
+                "my_role TEXT NOT NULL DEFAULT 'member')"
         )
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS group_messages (" +
@@ -56,11 +57,20 @@ class MessengerStore(context: Context) :
                 "is_read INTEGER NOT NULL DEFAULT 0)"
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_group_messages ON group_messages(group_id, server_id)")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS hidden_peers (" +
+                "username TEXT PRIMARY KEY," +
+                "hidden_at INTEGER NOT NULL DEFAULT 0)"
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             // ترقية تحفظ كل المحادثات الفردية الموجودة
+            createGroupTables(db)
+        }
+        if (oldVersion < 3) {
+            try { db.execSQL("ALTER TABLE groups_cache ADD COLUMN my_role TEXT NOT NULL DEFAULT 'member'") } catch (e: Exception) {}
             createGroupTables(db)
         }
     }
@@ -222,6 +232,7 @@ class MessengerStore(context: Context) :
                 put("unread", g.unread)
                 put("last_server_id", existing)
                 put("member_count", g.memberCount)
+                put("my_role", g.myRole)
             }
             db.insertWithOnConflict("groups_cache", null, v, SQLiteDatabase.CONFLICT_REPLACE)
             db.setTransactionSuccessful()
@@ -233,7 +244,7 @@ class MessengerStore(context: Context) :
     fun groups(): List<GroupInfo> {
         val out = ArrayList<GroupInfo>()
         readableDatabase.rawQuery(
-            "SELECT id,name,last_body,last_at,unread,member_count FROM groups_cache ORDER BY last_at DESC, id DESC",
+            "SELECT id,name,last_body,last_at,unread,member_count,my_role FROM groups_cache ORDER BY last_at DESC, id DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -244,7 +255,8 @@ class MessengerStore(context: Context) :
                         lastBody = c.getString(2) ?: "",
                         lastAt = c.getLong(3),
                         unread = c.getInt(4),
-                        memberCount = c.getInt(5)
+                        memberCount = c.getInt(5),
+                        myRole = c.getString(6) ?: "member"
                     )
                 )
             }
@@ -359,8 +371,84 @@ class MessengerStore(context: Context) :
         )
     }
 
+    // ---------- حذف محلي: محادثات مخفية ورسائل ومجموعات ----------
+
+    /** حذف المحادثة من قائمتي (جهازي فقط): يمسح النسخة المحلية ويخفيها حتى رسالة أحدث. */
+    fun hideConversationFromList(peer: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("messages", "peer=?", arrayOf(peer))
+            db.delete("peers", "username=?", arrayOf(peer))
+            val v = ContentValues().apply {
+                put("username", peer)
+                put("hidden_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("hidden_peers", null, v, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun isPeerHidden(peer: String, lastAt: Long): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT hidden_at FROM hidden_peers WHERE username=?", arrayOf(peer)
+        ).use { c ->
+            return if (c.moveToFirst()) lastAt <= c.getLong(0) else false
+        }
+    }
+
+    fun deleteLocalMessage(serverId: Long) {
+        writableDatabase.delete("messages", "server_id=?", arrayOf(serverId.toString()))
+    }
+
+    fun deleteLocalGroupMessage(groupId: Long, serverId: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("group_messages", "group_id=? AND server_id=?", arrayOf(groupId.toString(), serverId.toString()))
+            // تحديث معاينة المجموعة من آخر رسالة متبقية
+            db.rawQuery(
+                "SELECT body, created_at FROM group_messages WHERE group_id=? ORDER BY server_id DESC LIMIT 1",
+                arrayOf(groupId.toString())
+            ).use { c ->
+                val v = ContentValues().apply {
+                    if (c.moveToFirst()) {
+                        put("last_body", c.getString(0) ?: "")
+                        put("last_at", c.getLong(1))
+                    } else {
+                        put("last_body", "")
+                        put("last_at", 0L)
+                    }
+                }
+                db.update("groups_cache", v, "id=?", arrayOf(groupId.toString()))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun deleteGroupLocal(groupId: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("group_messages", "group_id=?", arrayOf(groupId.toString()))
+            db.delete("groups_cache", "id=?", arrayOf(groupId.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun setGroupMyRole(groupId: Long, role: String) {
+        val v = ContentValues().apply { put("my_role", role) }
+        writableDatabase.update("groups_cache", v, "id=?", arrayOf(groupId.toString()))
+    }
+
     companion object {
         const val DB_NAME = "messenger.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
     }
 }

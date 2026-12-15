@@ -161,12 +161,16 @@ function ensureSchema(env) {
         "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'",
         "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
         "ALTER TABLE users ADD COLUMN contact_verified INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE group_members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'",
       ];
       for (const sql of alters) {
         try { await env.DB.prepare(sql).run(); } catch (e) {}
       }
       try {
         await env.DB.prepare("UPDATE users SET contact_verified=1 WHERE (email IS NOT NULL OR phone IS NOT NULL) AND contact_verified=0").run();
+      } catch (e) {}
+      try {
+        await env.DB.prepare("UPDATE group_members SET role='owner' WHERE role='member' AND EXISTS (SELECT 1 FROM groups g WHERE g.id=group_members.group_id AND g.created_by=group_members.user_id)").run();
       } catch (e) {}
     })();
   }
@@ -245,10 +249,19 @@ async function getGroupOrNull(env, groupId, meId) {
 }
 async function groupMembers(env, groupId) {
   const rows = await env.DB.prepare(`
-    SELECT u.id, u.username, u.email, u.phone FROM group_members gm
+    SELECT u.id, u.username, u.email, u.phone, gm.role AS role FROM group_members gm
     JOIN users u ON u.id = gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at ASC
   `).bind(groupId).all();
   return rows.results || [];
+}
+async function memberRole(env, groupId, userId) {
+  const row = await env.DB.prepare(
+    "SELECT role FROM group_members WHERE group_id=? AND user_id=?").bind(groupId, userId).first();
+  return row ? (row.role || "member") : null;
+}
+async function pushToGroup(env, groupId, obj, excludeId) {
+  const members = await groupMembers(env, groupId);
+  await pushToUsers(env, members.filter((u) => u.id !== excludeId).map((u) => u.id), obj);
 }
 async function groupReadMap(env, groupId) {
   const rows = await env.DB.prepare(
@@ -534,7 +547,8 @@ async function handle(request, env) {
       });
     }
 
-    const groupMatch = /^\/api\/groups(?:\/(\d+))?(?:\/(members|messages|read))?$/.exec(route);
+    const groupMatch = /^\/api\/groups(?:\/(\d+))?(?:\/([a-z-]+))?$/.exec(route);
+    const groupMsgDeleteMatch = /^\/api\/groups\/(\d+)\/messages\/(\d+)\/(delete)$/.exec(route);
 
     if (route === "/api/groups" && request.method === "POST") {
       let body = null;
@@ -555,16 +569,16 @@ async function handle(request, env) {
         "INSERT INTO groups(name, created_by, created_at) VALUES(?,?,?)"
       ).bind(name, me.id, now).run();
       const gid = info.meta.last_row_id;
-      const ins = env.DB.prepare("INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at) VALUES(?,?,?)");
-      await ins.bind(gid, me.id, now).run();
-      for (const uid of memberIds) await ins.bind(gid, uid, now).run();
+      const ins = env.DB.prepare("INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at, role) VALUES(?,?,?,?)");
+      await ins.bind(gid, me.id, now, "owner").run();
+      for (const uid of memberIds) await ins.bind(gid, uid, now, "member").run();
       const members = await groupMembers(env, gid);
       return jsonResponse({ id: gid, name, members: members.map((u) => u.username) }, 201);
     }
 
     if (route === "/api/groups" && request.method === "GET") {
       const rows = await env.DB.prepare(`
-        SELECT g.id, g.name,
+        SELECT g.id, g.name, gm.role AS my_role,
                (SELECT body FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_body,
                (SELECT created_at FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_at,
                (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) AS member_count,
@@ -576,9 +590,25 @@ async function handle(request, env) {
       return jsonResponse({
         groups: (rows.results || []).map((g) => ({
           id: g.id, name: g.name, last_body: g.last_body, last_at: g.last_at,
-          unread: g.unread, member_count: g.member_count,
+          unread: g.unread, member_count: g.member_count, my_role: g.my_role || "member",
         })),
       });
+    }
+
+    // حذف رسالة مجموعة: المالك/الوكيل/المشرف يحذف الكل، العضو رسائله فقط
+    if (groupMsgDeleteMatch && request.method === "POST") {
+      const groupId = parseInt(groupMsgDeleteMatch[1], 10);
+      const messageId = parseInt(groupMsgDeleteMatch[2], 10);
+      const group = await getGroupOrNull(env, groupId, me.id);
+      if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+      const msg = await env.DB.prepare("SELECT * FROM messages WHERE id=? AND group_id=?").bind(messageId, groupId).first();
+      if (!msg) return jsonResponse({ error: "message_not_found" }, 404);
+      const aRole = await memberRole(env, groupId, me.id);
+      const privileged = aRole === "owner" || aRole === "deputy" || aRole === "moderator";
+      if (!privileged && msg.sender_id !== me.id) return jsonResponse({ error: "forbidden_role" }, 403);
+      await env.DB.prepare("DELETE FROM messages WHERE id=?").bind(messageId).run();
+      await pushToGroup(env, groupId, { type: "group_message_deleted", groupId, messageId });
+      return jsonResponse({ ok: true });
     }
 
     if (groupMatch && groupMatch[1]) {
@@ -607,8 +637,8 @@ async function handle(request, env) {
         if (!group) return jsonResponse({ error: "not_group_member" }, 403);
         const target = await findUserByIdentifier(env, String(body.username || body.identifier || "").trim());
         if (!target) return jsonResponse({ error: "user_not_found" }, 404);
-        await env.DB.prepare("INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at) VALUES(?,?,?)")
-          .bind(groupId, target.id, Date.now()).run();
+        await env.DB.prepare("INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at, role) VALUES(?,?,?,?)")
+          .bind(groupId, target.id, Date.now(), "member").run();
         const members = await groupMembers(env, groupId);
         return jsonResponse({ members: members.map((u) => u.username) });
       }
@@ -647,6 +677,94 @@ async function handle(request, env) {
         const message = await groupMessageJson(env, row, group, me, await groupReadMap(env, groupId), members.map((u) => u.id));
         await pushToUsers(env, members.filter((u) => u.id !== me.id).map((u) => u.id), { type: "message", message });
         return jsonResponse(message, 201);
+      }
+
+      if (sub === "role" && request.method === "POST") {
+        let body = null;
+        try { body = await request.json(); } catch (e) {}
+        if (!body) return jsonResponse({ error: "invalid_json" }, 400);
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        const newRole = String(body.role || "").trim();
+        if (!["deputy", "moderator", "member"].includes(newRole)) return jsonResponse({ error: "invalid_role" }, 400);
+        const target = await findUserByIdentifier(env, String(body.username || "").trim());
+        if (!target) return jsonResponse({ error: "user_not_found" }, 404);
+        const tRole = await memberRole(env, groupId, target.id);
+        if (!tRole) return jsonResponse({ error: "target_not_member" }, 404);
+        const aRole = await memberRole(env, groupId, me.id);
+        if (tRole === "owner") return jsonResponse({ error: "cannot_change_owner_role" }, 403);
+        if (newRole === "deputy") {
+          if (aRole !== "owner") return jsonResponse({ error: "forbidden_role" }, 403);
+          await env.DB.prepare("UPDATE group_members SET role='moderator' WHERE group_id=? AND role='deputy'").bind(groupId).run();
+        } else {
+          if (aRole !== "owner" && aRole !== "deputy") return jsonResponse({ error: "forbidden_role" }, 403);
+          if (tRole === "deputy" && aRole !== "owner") return jsonResponse({ error: "forbidden_role" }, 403);
+        }
+        await env.DB.prepare("UPDATE group_members SET role=? WHERE group_id=? AND user_id=?").bind(newRole, groupId, target.id).run();
+        await pushToGroup(env, groupId, { type: "group_role_changed", groupId, username: target.username, role: newRole });
+        return jsonResponse({ ok: true, username: target.username, role: newRole });
+      }
+
+      if (sub === "transfer-owner" && request.method === "POST") {
+        let body = null;
+        try { body = await request.json(); } catch (e) {}
+        if (!body) return jsonResponse({ error: "invalid_json" }, 400);
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        if ((await memberRole(env, groupId, me.id)) !== "owner") return jsonResponse({ error: "not_group_owner" }, 403);
+        const target = await findUserByIdentifier(env, String(body.username || "").trim());
+        if (!target) return jsonResponse({ error: "user_not_found" }, 404);
+        if (target.id === me.id) return jsonResponse({ error: "invalid_role" }, 400);
+        if (!(await memberRole(env, groupId, target.id))) return jsonResponse({ error: "target_not_member" }, 404);
+        await env.DB.prepare("UPDATE group_members SET role='moderator' WHERE group_id=? AND role='deputy'").bind(groupId).run();
+        await env.DB.prepare("UPDATE group_members SET role='deputy' WHERE group_id=? AND user_id=?").bind(groupId, me.id).run();
+        await env.DB.prepare("UPDATE group_members SET role='owner' WHERE group_id=? AND user_id=?").bind(groupId, target.id).run();
+        await env.DB.prepare("UPDATE groups SET created_by=? WHERE id=?").bind(target.id, groupId).run();
+        await pushToGroup(env, groupId, { type: "group_owner_transferred", groupId, from: me.username, to: target.username });
+        return jsonResponse({ ok: true, owner: target.username });
+      }
+
+      if (sub === "remove-member" && request.method === "POST") {
+        let body = null;
+        try { body = await request.json(); } catch (e) {}
+        if (!body) return jsonResponse({ error: "invalid_json" }, 400);
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        const target = await findUserByIdentifier(env, String(body.username || "").trim());
+        if (!target) return jsonResponse({ error: "user_not_found" }, 404);
+        const tRole = await memberRole(env, groupId, target.id);
+        if (!tRole) return jsonResponse({ error: "target_not_member" }, 404);
+        const aRole = await memberRole(env, groupId, me.id);
+        if (tRole === "owner") return jsonResponse({ error: "cannot_remove_owner" }, 403);
+        const allowed = aRole === "owner" || aRole === "deputy" || (aRole === "moderator" && tRole === "member");
+        if (!allowed) return jsonResponse({ error: "forbidden_role" }, 403);
+        await env.DB.prepare("DELETE FROM group_members WHERE group_id=? AND user_id=?").bind(groupId, target.id).run();
+        await env.DB.prepare("DELETE FROM group_reads WHERE group_id=? AND user_id=?").bind(groupId, target.id).run();
+        await pushToGroup(env, groupId, { type: "group_member_removed", groupId, username: target.username });
+        return jsonResponse({ ok: true });
+      }
+
+      if (sub === "leave" && request.method === "POST") {
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        if ((await memberRole(env, groupId, me.id)) === "owner") return jsonResponse({ error: "owner_cannot_leave" }, 400);
+        await env.DB.prepare("DELETE FROM group_members WHERE group_id=? AND user_id=?").bind(groupId, me.id).run();
+        await env.DB.prepare("DELETE FROM group_reads WHERE group_id=? AND user_id=?").bind(groupId, me.id).run();
+        await pushToGroup(env, groupId, { type: "group_member_removed", groupId, username: me.username, left: true }, me.id);
+        return jsonResponse({ ok: true });
+      }
+
+      if (sub === "delete" && request.method === "POST") {
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        const aRole = await memberRole(env, groupId, me.id);
+        if (aRole !== "owner" && aRole !== "deputy") return jsonResponse({ error: "forbidden_role" }, 403);
+        await pushToGroup(env, groupId, { type: "group_deleted", groupId });
+        await env.DB.prepare("DELETE FROM messages WHERE group_id=?").bind(groupId).run();
+        await env.DB.prepare("DELETE FROM group_members WHERE group_id=?").bind(groupId).run();
+        await env.DB.prepare("DELETE FROM group_reads WHERE group_id=?").bind(groupId).run();
+        await env.DB.prepare("DELETE FROM groups WHERE id=?").bind(groupId).run();
+        return jsonResponse({ ok: true });
       }
 
       if (sub === "read" && request.method === "POST") {

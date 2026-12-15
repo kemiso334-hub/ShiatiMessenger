@@ -60,7 +60,16 @@ data class GroupInfo(
     val lastBody: String,
     val lastAt: Long,
     val unread: Int,
-    val memberCount: Int
+    val memberCount: Int,
+    val myRole: String = "member"
+)
+
+/** عضو مجموعة مع دوره: owner (المنشئ) / deputy (وكيل) / moderator (مشرف) / member. */
+data class GroupMemberInfo(
+    val username: String,
+    val email: String = "",
+    val phone: String = "",
+    val role: String = "member"
 )
 
 data class AdminUser(
@@ -226,7 +235,8 @@ object ApiClient {
                             lastBody = if (o.isNull("last_body")) "" else o.optString("last_body"),
                             lastAt = o.optLong("last_at"),
                             unread = o.optInt("unread"),
-                            memberCount = o.optInt("member_count")
+                            memberCount = o.optInt("member_count"),
+                            myRole = o.optString("my_role", "member")
                         )
                     )
                 }
@@ -253,19 +263,68 @@ object ApiClient {
     }
 
     fun fetchGroupMembers(context: Context, groupId: Long,
-                          onOk: (List<String>) -> Unit, onErr: (String) -> Unit) {
+                          onOk: (List<GroupMemberInfo>) -> Unit, onErr: (String) -> Unit) {
         get(context, "/api/groups/$groupId/members",
             onOk = { json ->
                 val arr = json.optJSONArray("members") ?: JSONArray()
-                val out = ArrayList<String>()
+                val out = ArrayList<GroupMemberInfo>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val u = o.optString("username")
-                    if (u.isNotEmpty()) out.add(u)
+                    if (u.isNotEmpty()) {
+                        out.add(
+                            GroupMemberInfo(
+                                username = u,
+                                email = if (o.isNull("email")) "" else o.optString("email"),
+                                phone = if (o.isNull("phone")) "" else o.optString("phone"),
+                                role = o.optString("role", "member")
+                            )
+                        )
+                    }
                 }
                 onOk(out)
             },
             onErr = onErr)
+    }
+
+    private fun groupAction(context: Context, path: String, payload: JSONObject,
+                            onOk: () -> Unit, onErr: (String) -> Unit) {
+        request("POST", SessionStore.baseUrl(context), path, payload.toString(), SessionStore.token(context),
+            onOk = { onOk() },
+            onErr = onErr)
+    }
+
+    fun deleteGroupMessage(context: Context, groupId: Long, messageId: Long,
+                           onOk: () -> Unit, onErr: (String) -> Unit) {
+        groupAction(context, "/api/groups/$groupId/messages/$messageId/delete", JSONObject(), onOk, onErr)
+    }
+
+    fun setGroupMemberRole(context: Context, groupId: Long, username: String, role: String,
+                           onOk: () -> Unit, onErr: (String) -> Unit) {
+        groupAction(context, "/api/groups/$groupId/role",
+            JSONObject().put("username", username).put("role", role), onOk, onErr)
+    }
+
+    fun transferGroupOwner(context: Context, groupId: Long, username: String,
+                           onOk: () -> Unit, onErr: (String) -> Unit) {
+        groupAction(context, "/api/groups/$groupId/transfer-owner",
+            JSONObject().put("username", username), onOk, onErr)
+    }
+
+    fun removeGroupMember(context: Context, groupId: Long, username: String,
+                          onOk: () -> Unit, onErr: (String) -> Unit) {
+        groupAction(context, "/api/groups/$groupId/remove-member",
+            JSONObject().put("username", username), onOk, onErr)
+    }
+
+    fun leaveGroup(context: Context, groupId: Long,
+                   onOk: () -> Unit, onErr: (String) -> Unit) {
+        groupAction(context, "/api/groups/$groupId/leave", JSONObject(), onOk, onErr)
+    }
+
+    fun deleteGroup(context: Context, groupId: Long,
+                    onOk: () -> Unit, onErr: (String) -> Unit) {
+        groupAction(context, "/api/groups/$groupId/delete", JSONObject(), onOk, onErr)
     }
 
     fun addGroupMember(context: Context, groupId: Long, username: String,
@@ -383,6 +442,14 @@ object ApiClient {
                             "forbidden_admin" -> "لوحة المالك للمالك فقط"
                             "cannot_ban_self" -> "لا يمكنك حظر نفسك"
                             "cannot_ban_owner" -> "لا يمكن حظر المالك"
+                            "forbidden_role" -> "ليست لديك صلاحية لهذا الإجراء في المجموعة"
+                            "not_group_owner" -> "نقل الملكية لمنشئ المجموعة فقط"
+                            "cannot_change_owner_role" -> "لا يمكن تغيير دور منشئ المجموعة"
+                            "cannot_remove_owner" -> "لا يمكن طرد منشئ المجموعة"
+                            "owner_cannot_leave" -> "المالك لا يغادر: انقل الملكية أولاً أو احذف المجموعة"
+                            "target_not_member" -> "هذا الشخص ليس عضواً في المجموعة"
+                            "invalid_role" -> "دور غير صالح"
+                            "message_not_found" -> "الرسالة غير موجودة"
                             "group_not_found" -> "المجموعة غير موجودة"
                             "not_group_member" -> "لست عضواً في هذه المجموعة"
                             "invalid_group_name" -> "اسم مجموعة غير صالح"

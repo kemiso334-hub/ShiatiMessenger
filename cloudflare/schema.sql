@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS group_members (
   group_id INTEGER NOT NULL REFERENCES groups(id),
   user_id INTEGER NOT NULL REFERENCES users(id),
   joined_at INTEGER NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member',
   PRIMARY KEY(group_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS group_reads (

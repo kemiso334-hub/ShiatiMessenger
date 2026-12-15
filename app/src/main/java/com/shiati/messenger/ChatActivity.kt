@@ -21,6 +21,7 @@ class ChatActivity : AppCompatActivity() {
     private var peer: String = ""
     private var groupId: Long = 0L
     private var groupName: String = ""
+    private var myRole: String = "member"
 
     private fun isGroup(): Boolean = groupId > 0L
     private fun chatKey(): String = if (isGroup()) "group:$groupId" else "dm:$peer"
@@ -53,6 +54,41 @@ class ChatActivity : AppCompatActivity() {
             if (!isGroup() && from == peer) runOnUiThread { renderAll() }
         }
 
+        override fun onGroupDeleted(gid: Long) {
+            if (isGroup() && gid == groupId) {
+                runOnUiThread {
+                    Toast.makeText(this@ChatActivity, "حُذفت المجموعة", Toast.LENGTH_LONG).show()
+                    finish()
+                }
+            }
+        }
+
+        override fun onGroupRemoved(gid: Long, username: String) {
+            if (isGroup() && gid == groupId) {
+                if (username == myUsername) {
+                    runOnUiThread {
+                        Toast.makeText(this@ChatActivity, "أُزيلت من المجموعة", Toast.LENGTH_LONG).show()
+                        finish()
+                    }
+                } else {
+                    runOnUiThread { renderAll() }
+                }
+            }
+        }
+
+        override fun onGroupRoleChanged(gid: Long, username: String, role: String) {
+            if (isGroup() && gid == groupId && username == myUsername) {
+                myRole = role
+                runOnUiThread {
+                    Toast.makeText(this@ChatActivity, "دورك الآن: ${MainActivity.groupRoleLabel(role)}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        override fun onGroupMessageDeleted(gid: Long, messageId: Long) {
+            if (isGroup() && gid == groupId) runOnUiThread { renderAll() }
+        }
+
         override fun onGroupRead(groupId: Long, from: String) {
             if (isGroup() && groupId == this@ChatActivity.groupId) {
                 runOnUiThread { renderAll() }
@@ -70,6 +106,7 @@ class ChatActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         groupId = intent.getLongExtra("groupId", 0L)
         groupName = intent.getStringExtra("groupName") ?: ""
+        myRole = intent.getStringExtra("myRole") ?: "member"
         peer = intent.getStringExtra("peer") ?: ""
         if (!isGroup() && peer.isEmpty()) {
             finish()
@@ -81,6 +118,9 @@ class ChatActivity : AppCompatActivity() {
         }
         myUsername = SessionStore.username(this) ?: ""
         store = MessengerStore(this)
+        if (isGroup()) {
+            store.groups().firstOrNull { it.id == groupId }?.let { myRole = it.myRole }
+        }
         buildUi()
         renderAll()
         syncFromServer()
@@ -246,6 +286,10 @@ class ChatActivity : AppCompatActivity() {
                 (background as GradientDrawable).setStroke(dp(1), Color.parseColor("#D8EADD"))
             }
         }
+        column.setOnLongClickListener {
+            onBubbleLongPress(m, mine)
+            true
+        }
         if (isGroup() && !mine) {
             column.addView(TextView(this).apply {
                 text = m.from
@@ -354,13 +398,80 @@ class ChatActivity : AppCompatActivity() {
             onErr = {})
     }
 
+    private fun onBubbleLongPress(m: ChatMessage, mine: Boolean) {
+        val privileged = myRole == "owner" || myRole == "deputy" || myRole == "moderator"
+        if (isGroup() && !mine && !privileged) {
+            Toast.makeText(this, "لا صلاحية لحذف رسائل الآخرين", Toast.LENGTH_SHORT).show()
+            return
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("حذف الرسالة؟")
+            .setMessage(m.body)
+            .setPositiveButton("حذف") { _, _ ->
+                if (isGroup()) {
+                    ApiClient.deleteGroupMessage(this, groupId, m.id,
+                        onOk = {
+                            runOnUiThread {
+                                store.deleteLocalGroupMessage(groupId, m.id)
+                                renderAll()
+                            }
+                        },
+                        onErr = { err -> runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_LONG).show() } })
+                } else {
+                    // فردية: حذف من جهازي فقط
+                    store.deleteLocalMessage(m.id)
+                    renderAll()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun refreshMyRole() {
+        ApiClient.fetchGroups(this,
+            onOk = { list ->
+                runOnUiThread {
+                    for (g in list) {
+                        store.upsertGroup(g)
+                        if (g.id == groupId) myRole = g.myRole
+                    }
+                }
+            },
+            onErr = {})
+    }
+
+    private fun confirmGroupAction(title: String, message: String, positive: String, action: () -> Unit) {
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(positive) { _, _ -> action() }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun afterGroupAction(msg: String) {
+        runOnUiThread {
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            refreshMyRole()
+            showMembersDialog()
+        }
+    }
+
+    private fun groupActionErr(err: String) {
+        runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_LONG).show() }
+    }
+
     private fun showMembersDialog() {
         ApiClient.fetchGroupMembers(this, groupId,
             onOk = { members ->
                 runOnUiThread {
+                    val labels = members.map { m ->
+                        "${m.username} — ${MainActivity.groupRoleLabel(m.role)}" +
+                            if (m.username == myUsername) " (أنت)" else ""
+                    }.toTypedArray()
                     androidx.appcompat.app.AlertDialog.Builder(this)
-                        .setTitle("أعضاء المجموعة (${members.size})")
-                        .setMessage(if (members.isEmpty()) "لا أعضاء" else members.joinToString("\n"))
+                        .setTitle("أعضاء المجموعة (${members.size}) — دورك: ${MainActivity.groupRoleLabel(myRole)}")
+                        .setItems(labels) { _, which -> onMemberTap(members[which]) }
                         .setPositiveButton("إضافة عضو") { _, _ -> showAddMemberDialog() }
                         .setNegativeButton("إغلاق", null)
                         .show()
@@ -369,6 +480,85 @@ class ChatActivity : AppCompatActivity() {
             onErr = { err ->
                 runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_LONG).show() }
             })
+    }
+
+    private fun onMemberTap(m: GroupMemberInfo) {
+        data class Act(val label: String, val run: () -> Unit)
+        val acts = ArrayList<Act>()
+        val isPrivileged = myRole == "owner" || myRole == "deputy"
+        if (m.username == myUsername) {
+            if (myRole != "owner") {
+                acts.add(Act("مغادرة المجموعة") {
+                    confirmGroupAction("مغادرة المجموعة؟", "ستغادر «$groupName» نهائياً.", "مغادرة") {
+                        ApiClient.leaveGroup(this, groupId,
+                            onOk = { runOnUiThread { store.deleteGroupLocal(groupId); finish() } },
+                            onErr = { err -> groupActionErr(err) })
+                    }
+                })
+            }
+        } else if (m.role != "owner") {
+            if (myRole == "owner") {
+                if (m.role != "deputy") {
+                    acts.add(Act("تعيينه وكيلاً للمجموعة") {
+                        ApiClient.setGroupMemberRole(this, groupId, m.username, "deputy",
+                            onOk = { afterGroupAction("صار ${m.username} وكيل المجموعة (الوكيل السابق صار مشرفاً إن وجد)") },
+                            onErr = { err -> groupActionErr(err) })
+                    })
+                }
+                acts.add(Act("نقل ملكية المجموعة له") {
+                    confirmGroupAction("نقل الملكية؟", "سيصبح ${m.username} منشئ/مالك المجموعة، وتصبح أنت الوكيل. هذا الإجراء لمنشئ المجموعة فقط.", "نقل الملكية") {
+                        ApiClient.transferGroupOwner(this, groupId, m.username,
+                            onOk = { afterGroupAction("نُقلت ملكية المجموعة إلى ${m.username} — دورك الآن: وكيل") },
+                            onErr = { err -> groupActionErr(err) })
+                    }
+                })
+            }
+            if (isPrivileged) {
+                when (m.role) {
+                    "moderator" -> acts.add(Act("إزالة الإشراف عنه") {
+                        ApiClient.setGroupMemberRole(this, groupId, m.username, "member",
+                            onOk = { afterGroupAction("أُزيل الإشراف عن ${m.username}") },
+                            onErr = { err -> groupActionErr(err) })
+                    })
+                    "member" -> acts.add(Act("تعيينه مشرفاً") {
+                        ApiClient.setGroupMemberRole(this, groupId, m.username, "moderator",
+                            onOk = { afterGroupAction("صار ${m.username} مشرفاً") },
+                            onErr = { err -> groupActionErr(err) })
+                    })
+                    "deputy" -> if (myRole == "owner") {
+                        acts.add(Act("إزالة الوكالة عنه") {
+                            ApiClient.setGroupMemberRole(this, groupId, m.username, "member",
+                                onOk = { afterGroupAction("أُزيلت الوكالة عن ${m.username}") },
+                                onErr = { err -> groupActionErr(err) })
+                        })
+                    }
+                }
+                acts.add(Act("طرده من المجموعة") {
+                    confirmGroupAction("طرد ${m.username}؟", "سيُزال من المجموعة فوراً ولن يرى رسائلها الجديدة.", "طرد") {
+                        ApiClient.removeGroupMember(this, groupId, m.username,
+                            onOk = { afterGroupAction("طُرد ${m.username} من المجموعة") },
+                            onErr = { err -> groupActionErr(err) })
+                    }
+                })
+            } else if (myRole == "moderator" && m.role == "member") {
+                acts.add(Act("طرده من المجموعة") {
+                    confirmGroupAction("طرد ${m.username}؟", "سيُزال من المجموعة فوراً.", "طرد") {
+                        ApiClient.removeGroupMember(this, groupId, m.username,
+                            onOk = { afterGroupAction("طُرد ${m.username} من المجموعة") },
+                            onErr = { err -> groupActionErr(err) })
+                    }
+                })
+            }
+        }
+        if (acts.isEmpty()) {
+            Toast.makeText(this, "لا إجراءات متاحة لهذا العضو بدورك الحالي", Toast.LENGTH_SHORT).show()
+            return
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("${m.username} — ${MainActivity.groupRoleLabel(m.role)}")
+            .setItems(acts.map { it.label }.toTypedArray()) { _, which -> acts[which].run() }
+            .setNegativeButton("إلغاء", null)
+            .show()
     }
 
     private fun showAddMemberDialog() {

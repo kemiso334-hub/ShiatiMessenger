@@ -50,6 +50,22 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { renderConversations() }
         }
 
+        override fun onGroupDeleted(groupId: Long) {
+            runOnUiThread { renderConversations() }
+        }
+
+        override fun onGroupRemoved(groupId: Long, username: String) {
+            runOnUiThread { renderConversations(); syncGroups() }
+        }
+
+        override fun onGroupRoleChanged(groupId: Long, username: String, role: String) {
+            runOnUiThread { renderConversations(); syncGroups() }
+        }
+
+        override fun onGroupMessageDeleted(groupId: Long, messageId: Long) {
+            runOnUiThread { renderConversations() }
+        }
+
         override fun onConnectionChanged(connected: Boolean) {
             runOnUiThread {
                 statusText.text = if (connected) "متصل" else "غير متصل — إعادة محاولة تلقائية..."
@@ -223,7 +239,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderConversations() {
         listContainer.removeAllViews()
-        val peers = store.peers()
+        val peers = store.peers().filter { !store.isPeerHidden(it.username, it.lastAt) }
         val groups = store.groups()
         if (peers.isEmpty() && groups.isEmpty()) {
             listContainer.addView(TextView(this).apply {
@@ -253,7 +269,12 @@ class MainActivity : AppCompatActivity() {
                 val intent = Intent(this@MainActivity, ChatActivity::class.java)
                 intent.putExtra("groupId", g.id)
                 intent.putExtra("groupName", g.name)
+                intent.putExtra("myRole", g.myRole)
                 startActivity(intent)
+            }
+            setOnLongClickListener {
+                showGroupActions(g)
+                true
             }
         }
         val lp = LinearLayout.LayoutParams(
@@ -275,7 +296,13 @@ class MainActivity : AppCompatActivity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         texts.addView(TextView(this).apply {
-            text = if (g.lastBody.isEmpty()) "مجموعة · ${g.memberCount} عضو" else "${g.memberCount} عضو · ${g.lastBody}"
+            val roleBadge = when (g.myRole) {
+                "owner" -> "المنشئ · "
+                "deputy" -> "وكيل · "
+                "moderator" -> "مشرف · "
+                else -> ""
+            }
+            text = roleBadge + if (g.lastBody.isEmpty()) "مجموعة · ${g.memberCount} عضو" else "${g.memberCount} عضو · ${g.lastBody}"
             textSize = 14f
             setTextColor(Color.parseColor("#64796B"))
             maxLines = 1
@@ -373,6 +400,10 @@ class MainActivity : AppCompatActivity() {
                 val intent = Intent(this@MainActivity, ChatActivity::class.java)
                 intent.putExtra("peer", conv.username)
                 startActivity(intent)
+            }
+            setOnLongClickListener {
+                showConversationActions(conv)
+                true
             }
         }
         val lp = LinearLayout.LayoutParams(
@@ -473,6 +504,88 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showConversationActions(conv: Conversation) {
+        AlertDialog.Builder(this)
+            .setTitle(conv.username)
+            .setItems(arrayOf("فتح المحادثة", "حذف المحادثة من قائمتي")) { _, which ->
+                if (which == 0) {
+                    val intent = Intent(this, ChatActivity::class.java)
+                    intent.putExtra("peer", conv.username)
+                    startActivity(intent)
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("حذف المحادثة؟")
+                        .setMessage("ستُحذف المحادثة من قائمتك على جهازك فقط، وتبقى الرسائل عند ${conv.username}. إن أرسل لك رسالة جديدة ستظهر المحادثة مجدداً.")
+                        .setPositiveButton("حذف") { _, _ ->
+                            store.hideConversationFromList(conv.username)
+                            renderConversations()
+                            Toast.makeText(this, "حُذفت المحادثة من قائمتك", Toast.LENGTH_SHORT).show()
+                        }
+                        .setNegativeButton("إلغاء", null)
+                        .show()
+                }
+            }
+            .show()
+    }
+
+    private fun showGroupActions(g: GroupInfo) {
+        val labels = ArrayList<String>()
+        labels.add("فتح المجموعة")
+        val canDelete = g.myRole == "owner" || g.myRole == "deputy"
+        if (canDelete) labels.add("حذف المجموعة نهائياً")
+        if (g.myRole != "owner") labels.add("مغادرة المجموعة")
+        AlertDialog.Builder(this)
+            .setTitle(g.name)
+            .setItems(labels.toTypedArray()) { _, which ->
+                when (labels[which]) {
+                    "فتح المجموعة" -> {
+                        val intent = Intent(this, ChatActivity::class.java)
+                        intent.putExtra("groupId", g.id)
+                        intent.putExtra("groupName", g.name)
+                        intent.putExtra("myRole", g.myRole)
+                        startActivity(intent)
+                    }
+                    "حذف المجموعة نهائياً" -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("حذف المجموعة؟")
+                            .setMessage("ستُحذف المجموعة نهائياً ورسائلها من كل الأعضاء. لا يمكن التراجع.")
+                            .setPositiveButton("حذف نهائي") { _, _ ->
+                                ApiClient.deleteGroup(this, g.id,
+                                    onOk = {
+                                        runOnUiThread {
+                                            store.deleteGroupLocal(g.id)
+                                            renderConversations()
+                                            Toast.makeText(this, "حُذفت المجموعة", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onErr = { msg -> runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() } })
+                            }
+                            .setNegativeButton("إلغاء", null)
+                            .show()
+                    }
+                    "مغادرة المجموعة" -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("مغادرة المجموعة؟")
+                            .setMessage("ستغادر «${g.name}» ولن تصلك رسائلها.")
+                            .setPositiveButton("مغادرة") { _, _ ->
+                                ApiClient.leaveGroup(this, g.id,
+                                    onOk = {
+                                        runOnUiThread {
+                                            store.deleteGroupLocal(g.id)
+                                            renderConversations()
+                                            Toast.makeText(this, "غادرت المجموعة", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onErr = { msg -> runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() } })
+                            }
+                            .setNegativeButton("إلغاء", null)
+                            .show()
+                    }
+                }
+            }
+            .show()
+    }
+
     private fun autoUpdateCheck() {
         if (updateCheckedOnce) return
         updateCheckedOnce = true
@@ -557,6 +670,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        fun groupRoleLabel(role: String): String = when (role) {
+            "owner" -> "المنشئ (المالك)"
+            "deputy" -> "وكيل"
+            "moderator" -> "مشرف"
+            else -> "عضو"
+        }
+
         fun formatTime(ms: Long): String {
             if (ms <= 0L) return ""
             val now = java.util.Calendar.getInstance()

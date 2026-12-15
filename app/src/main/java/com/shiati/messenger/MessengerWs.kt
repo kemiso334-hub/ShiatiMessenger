@@ -29,6 +29,10 @@ object MessengerWs {
         fun onGroupMessage(message: ChatMessage) {}
         fun onPeerRead(peer: String) {}
         fun onGroupRead(groupId: Long, from: String) {}
+        fun onGroupDeleted(groupId: Long) {}
+        fun onGroupRemoved(groupId: Long, username: String) {}
+        fun onGroupRoleChanged(groupId: Long, username: String, role: String) {}
+        fun onGroupMessageDeleted(groupId: Long, messageId: Long) {}
         fun onConnectionChanged(connected: Boolean) {}
     }
 
@@ -113,6 +117,49 @@ object MessengerWs {
                                     if (from.isNotEmpty()) {
                                         store?.markOutgoingRead(from, myName)
                                         listener?.onPeerRead(from)
+                                    }
+                                }
+                                "group_deleted" -> {
+                                    val gid = json.optLong("groupId")
+                                    if (gid != 0L) {
+                                        store?.deleteGroupLocal(gid)
+                                        listener?.onGroupDeleted(gid)
+                                    }
+                                }
+                                "group_member_removed" -> {
+                                    val gid = json.optLong("groupId")
+                                    val uname = json.optString("username")
+                                    if (gid != 0L && uname.isNotEmpty()) {
+                                        if (uname == myName) store?.deleteGroupLocal(gid)
+                                        listener?.onGroupRemoved(gid, uname)
+                                    }
+                                }
+                                "group_role_changed" -> {
+                                    val gid = json.optLong("groupId")
+                                    val uname = json.optString("username")
+                                    val role = json.optString("role")
+                                    if (gid != 0L && uname.isNotEmpty()) {
+                                        if (uname == myName) store?.setGroupMyRole(gid, role)
+                                        listener?.onGroupRoleChanged(gid, uname, role)
+                                    }
+                                }
+                                "group_owner_transferred" -> {
+                                    val gid = json.optLong("groupId")
+                                    val from = json.optString("from")
+                                    val to = json.optString("to")
+                                    if (gid != 0L) {
+                                        if (to == myName) store?.setGroupMyRole(gid, "owner")
+                                        if (from == myName) store?.setGroupMyRole(gid, "deputy")
+                                        listener?.onGroupRoleChanged(gid, to, "owner")
+                                        listener?.onGroupRoleChanged(gid, from, "deputy")
+                                    }
+                                }
+                                "group_message_deleted" -> {
+                                    val gid = json.optLong("groupId")
+                                    val mid = json.optLong("messageId")
+                                    if (gid != 0L && mid != 0L) {
+                                        store?.deleteLocalGroupMessage(gid, mid)
+                                        listener?.onGroupMessageDeleted(gid, mid)
                                     }
                                 }
                                 "group_read" -> {
