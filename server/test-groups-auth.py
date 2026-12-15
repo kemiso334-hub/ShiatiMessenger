@@ -25,7 +25,8 @@ def check(cond, msg):
         sys.exit(1)
 
 def ensure_user(username, password, extra=None):
-    body = {"username": username, "password": password}
+    # التسجيل يتطلب بريداً أو هاتفاً؛ اسم المستخدم وحده لاسم العرض فقط
+    body = {"username": username, "email": username + "@example.com", "password": password}
     if extra:
         body.update(extra)
     s, r = call("POST", "/api/register", body)

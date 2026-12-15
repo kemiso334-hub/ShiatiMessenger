@@ -14,20 +14,25 @@ object SessionStore {
     private const val PREFS = "messenger_prefs"
     private const val KEY_TOKEN = "token"
     private const val KEY_USERNAME = "username"
+    private const val KEY_ROLE = "role"
     private const val KEY_BASE_URL = "server_url"
     const val DEFAULT_BASE_URL = "https://shiati-messenger.shiati-messenger.workers.dev"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun save(context: Context, token: String, username: String, baseUrl: String) {
+    fun save(context: Context, token: String, username: String, baseUrl: String, role: String = "user") {
         // الخادم ثابت داخل التطبيق ولا يتغير بتعديل الحقل أو بيانات قديمة.
         prefs(context).edit()
             .putString(KEY_TOKEN, token)
             .putString(KEY_USERNAME, username)
+            .putString(KEY_ROLE, role)
             .putString(KEY_BASE_URL, DEFAULT_BASE_URL)
             .apply()
     }
+
+    fun role(context: Context): String = prefs(context).getString(KEY_ROLE, "user") ?: "user"
+    fun isOwner(context: Context): Boolean = role(context) == "owner"
 
     fun clear(context: Context) {
         prefs(context).edit().clear().apply()
@@ -58,6 +63,33 @@ data class GroupInfo(
     val memberCount: Int
 )
 
+data class AdminUser(
+    val id: Long,
+    val username: String,
+    val email: String,
+    val phone: String,
+    val role: String,
+    val status: String,
+    val contactVerified: Boolean,
+    val createdAt: Long,
+    val groupsCount: Int,
+    val messagesCount: Int
+) {
+    val isOwner: Boolean get() = role == "owner"
+    val isBanned: Boolean get() = status == "banned"
+}
+
+data class AdminGroup(
+    val id: Long,
+    val name: String,
+    val creatorName: String,
+    val createdAt: Long,
+    val memberCount: Int,
+    val messageCount: Int,
+    val lastBody: String,
+    val lastAt: Long
+)
+
 data class ChatMessage(
     val id: Long,
     val from: String,
@@ -79,7 +111,7 @@ object ApiClient {
     private val JSON_MEDIA = "application/json".toMediaType()
 
     interface AuthCallback {
-        fun onSuccess(token: String, username: String)
+        fun onSuccess(token: String, username: String, role: String)
         fun onError(message: String)
     }
 
@@ -100,7 +132,7 @@ object ApiClient {
         request("POST", baseUrl, path, body, null,
             onOk = { json ->
                 try {
-                    cb.onSuccess(json.getString("token"), json.getString("username"))
+                    cb.onSuccess(json.getString("token"), json.getString("username"), json.optString("role", "user"))
                 } catch (e: Exception) {
                     cb.onError("رد غير صالح من الخادم")
                 }
@@ -344,6 +376,11 @@ object ApiClient {
                             "invalid_phone" -> "رقم هاتف غير صالح"
                             "email_taken" -> "هذا البريد مسجل مسبقاً"
                             "phone_taken" -> "هذا الرقم مسجل مسبقاً"
+                            "banned" -> "هذا الحساب محظور من المالك"
+                            "email_or_phone_required" -> "التسجيل يتطلب بريداً إلكترونياً أو رقم هاتف"
+                            "forbidden_admin" -> "لوحة المالك للمالك فقط"
+                            "cannot_ban_self" -> "لا يمكنك حظر نفسك"
+                            "cannot_ban_owner" -> "لا يمكن حظر المالك"
                             "group_not_found" -> "المجموعة غير موجودة"
                             "not_group_member" -> "لست عضواً في هذه المجموعة"
                             "invalid_group_name" -> "اسم مجموعة غير صالح"
@@ -353,6 +390,77 @@ object ApiClient {
                 }
             }
         })
+    }
+
+    // ---------- لوحة المالك (Owner) ----------
+
+    fun adminUsers(context: Context,
+                   onOk: (List<AdminUser>) -> Unit, onErr: (String) -> Unit) {
+        get(context, "/api/admin/users",
+            onOk = { json ->
+                val arr = json.optJSONArray("users") ?: JSONArray()
+                val out = ArrayList<AdminUser>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    out.add(
+                        AdminUser(
+                            id = o.optLong("id"),
+                            username = o.optString("username"),
+                            email = if (o.isNull("email")) "" else o.optString("email"),
+                            phone = if (o.isNull("phone")) "" else o.optString("phone"),
+                            role = o.optString("role", "user"),
+                            status = o.optString("status", "active"),
+                            contactVerified = o.optBoolean("contact_verified"),
+                            createdAt = o.optLong("created_at"),
+                            groupsCount = o.optInt("groups_count"),
+                            messagesCount = o.optInt("messages_count")
+                        )
+                    )
+                }
+                onOk(out)
+            },
+            onErr = onErr)
+    }
+
+    fun adminSetBan(context: Context, userId: Long, banned: Boolean,
+                    onOk: () -> Unit, onErr: (String) -> Unit) {
+        val path = "/api/admin/users/$userId/" + if (banned) "ban" else "unban"
+        request("POST", SessionStore.baseUrl(context), path, "{}", SessionStore.token(context),
+            onOk = { onOk() },
+            onErr = onErr)
+    }
+
+    fun adminGroups(context: Context,
+                    onOk: (List<AdminGroup>) -> Unit, onErr: (String) -> Unit) {
+        get(context, "/api/admin/groups",
+            onOk = { json ->
+                val arr = json.optJSONArray("groups") ?: JSONArray()
+                val out = ArrayList<AdminGroup>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    out.add(
+                        AdminGroup(
+                            id = o.optLong("id"),
+                            name = o.optString("name"),
+                            creatorName = if (o.isNull("creator_name")) "" else o.optString("creator_name"),
+                            createdAt = o.optLong("created_at"),
+                            memberCount = o.optInt("member_count"),
+                            messageCount = o.optInt("message_count"),
+                            lastBody = if (o.isNull("last_body")) "" else o.optString("last_body"),
+                            lastAt = o.optLong("last_at")
+                        )
+                    )
+                }
+                onOk(out)
+            },
+            onErr = onErr)
+    }
+
+    fun adminGroupMessages(context: Context, groupId: Long,
+                           onOk: (List<ChatMessage>) -> Unit, onErr: (String) -> Unit) {
+        get(context, "/api/admin/groups/$groupId/messages?after=0&limit=200",
+            onOk = { json -> onOk(parseMessages(json)) },
+            onErr = onErr)
     }
 
     fun wsUrl(context: Context): String {

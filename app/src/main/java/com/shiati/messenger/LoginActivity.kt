@@ -63,7 +63,7 @@ class LoginActivity : AppCompatActivity() {
             isEnabled = false
         }
         root.addView(serverField)
-        usernameField = field("اسم المستخدم أو البريد أو رقم الهاتف", "")
+        usernameField = field("للتسجيل: بريد إلكتروني أو رقم هاتف · للدخول: أي معرّف", "")
         root.addView(usernameField)
         passwordField = field("كلمة المرور", "").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -157,6 +157,14 @@ class LoginActivity : AppCompatActivity() {
         }
     }
 
+    /** بريد (يحتوي @) أو هاتف (أرقام و+ فقط بعد إزالة المسافات والشرطات، 7–15 رقماً). */
+    private fun isEmailOrPhone(v: String): Boolean {
+        val s = v.trim()
+        if (s.contains("@")) return true
+        val cleaned = s.replace(" ", "").replace("-", "")
+        return Regex("^\\+?[0-9]{7,15}$").matches(cleaned)
+    }
+
     private fun submit(login: Boolean) {
         val base = SessionStore.DEFAULT_BASE_URL
         val username = usernameField.text.toString().trim()
@@ -164,13 +172,18 @@ class LoginActivity : AppCompatActivity() {
         statusText.text = ""
         if (base.isEmpty()) { statusText.text = "أدخل عنوان الخادم"; return }
         if (username.length < 3) { statusText.text = "المعرّف قصير (3 أحرف على الأقل)"; return }
+        // التسجيل الجديد بالبريد الإلكتروني أو رقم الهاتف فقط (اسم المستخدم وحده لا يكفي)
+        if (!login && !isEmailOrPhone(username)) {
+            statusText.text = "التسجيل يتطلب بريداً إلكترونياً أو رقم هاتف — الدخول ممكن بأي معرّف"
+            return
+        }
         if (password.length < 6) { statusText.text = "كلمة المرور قصيرة (6 أحرف على الأقل)"; return }
         setBusy(true)
         val cb = object : ApiClient.AuthCallback {
-            override fun onSuccess(token: String, savedUsername: String) {
+            override fun onSuccess(token: String, savedUsername: String, role: String) {
                 runOnUiThread {
                     setBusy(false)
-                    SessionStore.save(this@LoginActivity, token, savedUsername, base)
+                    SessionStore.save(this@LoginActivity, token, savedUsername, base, role)
                     Toast.makeText(this@LoginActivity, "مرحباً $savedUsername", Toast.LENGTH_SHORT).show()
                     goToMain()
                 }

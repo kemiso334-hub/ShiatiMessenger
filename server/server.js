@@ -12,6 +12,8 @@ const { DatabaseSync } = require('node:sqlite');
 const WebSocket = require('ws');
 
 const PORT = parseInt(process.env.PORT || '8787', 10);
+// معرّف المالك (بريد/هاتف/اسم مستخدم): الحساب المطابق يصبح مالكاً تلقائياً. إن لم يُضبط، أول حساب يُسجَّل يصبح المالك.
+const OWNER_IDENTIFIER = String(process.env.MESSENGER_OWNER || '').trim().toLowerCase();
 const DB_PATH = process.env.MESSENGER_DB || path.join(__dirname, 'data.db');
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_BODY = 64 * 1024;
@@ -27,7 +29,10 @@ CREATE TABLE IF NOT EXISTS users (
   phone TEXT UNIQUE,
   pass_hash TEXT NOT NULL,
   salt TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  role TEXT NOT NULL DEFAULT 'user',
+  status TEXT NOT NULL DEFAULT 'active',
+  contact_verified INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,6 +75,11 @@ function ensureColumn(table, column, ddl) {
 }
 ensureColumn('users', 'email', 'email TEXT UNIQUE');
 ensureColumn('users', 'phone', 'phone TEXT UNIQUE');
+ensureColumn('users', 'role', "role TEXT NOT NULL DEFAULT 'user'");
+ensureColumn('users', 'status', "status TEXT NOT NULL DEFAULT 'active'");
+ensureColumn('users', 'contact_verified', 'contact_verified INTEGER NOT NULL DEFAULT 0');
+// التحقق = بريد/هاتف بصيغة صحيحة ومتفرد عند التسجيل: الحسابات ذات البريد/الهاتف موثقة
+try { db.exec('UPDATE users SET contact_verified=1 WHERE (email IS NOT NULL OR phone IS NOT NULL) AND contact_verified=0'); } catch (e) {}
 ensureColumn('messages', 'group_id', 'group_id INTEGER');
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)'); } catch (e) {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)'); } catch (e) {}
@@ -212,11 +222,38 @@ function authUser(req) {
   if (!match) return null;
   const data = verifyToken(match[1]);
   if (!data) return null;
-  const user = db.prepare('SELECT id, username, email, phone FROM users WHERE id=?').get(data.uid);
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(data.uid);
   return user || null;
 }
 function publicUser(user) {
-  return { id: user.id, username: user.username, email: user.email || null, phone: user.phone || null };
+  return {
+    id: user.id, username: user.username, email: user.email || null, phone: user.phone || null,
+    role: user.role || 'user', status: user.status || 'active',
+    contact_verified: !!(user.contact_verified || user.email || user.phone),
+    created_at: user.created_at || null,
+  };
+}
+function matchesOwnerIdentifier(u) {
+  if (!OWNER_IDENTIFIER || !u) return false;
+  if (u.email && u.email.toLowerCase() === OWNER_IDENTIFIER) return true;
+  if (u.phone && normalizePhone(u.phone) === normalizePhone(OWNER_IDENTIFIER)) return true;
+  if (u.username && u.username.toLowerCase() === OWNER_IDENTIFIER) return true;
+  return false;
+}
+function isOwnerUser(u) {
+  return !!u && (u.role === 'owner' || matchesOwnerIdentifier(u));
+}
+function ensureOwnerRole(u) {
+  if (u && u.role !== 'owner' && matchesOwnerIdentifier(u)) {
+    db.prepare("UPDATE users SET role='owner' WHERE id=?").run(u.id);
+    u.role = 'owner';
+  }
+  return u;
+}
+function requireOwner(res, me) {
+  ensureOwnerRole(me);
+  if (!isOwnerUser(me)) { sendJson(res, 403, { error: 'forbidden_admin' }); return false; }
+  return true;
 }
 
 // ---------- مجموعات: مساعدات ----------
@@ -304,6 +341,8 @@ const server = http.createServer((req, res) => {
         else if (c.type === 'phone') { phone = c.value; username = ''; }
       }
       if (!username && !email && !phone) return sendJson(res, 400, { error: 'missing_identifier' });
+      // التسجيل باسم مستخدم فقط ممنوع: البريد الإلكتروني أو رقم الهاتف إلزامي واحد منهما على الأقل
+      if (!email && !phone) return sendJson(res, 400, { error: 'email_or_phone_required' });
       if (username && !USERNAME_RE.test(username)) return sendJson(res, 400, { error: 'invalid_username' });
       if (email && !EMAIL_RE.test(email)) return sendJson(res, 400, { error: 'invalid_email' });
       if (phone && !/^\+?[0-9]{7,15}$/.test(phone)) return sendJson(res, 400, { error: 'invalid_phone' });
@@ -321,10 +360,16 @@ const server = http.createServer((req, res) => {
         return sendJson(res, 409, { error: 'phone_taken' });
       }
       const { salt, hash } = hashPassword(password);
-      const info = db.prepare('INSERT INTO users(username, email, phone, pass_hash, salt, created_at) VALUES(?,?,?,?,?,?)')
-        .run(username, email, phone, hash, salt, Date.now());
+      let role = 'user';
+      if (matchesOwnerIdentifier({ username, email, phone })) role = 'owner';
+      else if (!OWNER_IDENTIFIER && !db.prepare("SELECT id FROM users WHERE role='owner' LIMIT 1").get()) role = 'owner';
+      const info = db.prepare('INSERT INTO users(username, email, phone, pass_hash, salt, created_at, role, status, contact_verified) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(username, email, phone, hash, salt, Date.now(), role, 'active', (email || phone) ? 1 : 0);
       const userId = Number(info.lastInsertRowid);
-      sendJson(res, 201, { token: signToken(userId, username), username, email, phone });
+      sendJson(res, 201, {
+        token: signToken(userId, username), username, email, phone,
+        role, status: 'active', contact_verified: !!(email || phone),
+      });
     });
     return;
   }
@@ -339,11 +384,15 @@ const server = http.createServer((req, res) => {
       if (!user || !verifyPassword(password, user.salt, user.pass_hash)) {
         return sendJson(res, 401, { error: 'invalid_credentials' });
       }
+      if (user.status === 'banned') return sendJson(res, 403, { error: 'banned' });
+      ensureOwnerRole(user);
       sendJson(res, 200, {
         token: signToken(user.id, user.username),
         username: user.username,
         email: user.email || null,
         phone: user.phone || null,
+        role: user.role || 'user', status: user.status || 'active',
+        contact_verified: !!(user.contact_verified || user.email || user.phone),
       });
     });
     return;
@@ -351,6 +400,67 @@ const server = http.createServer((req, res) => {
 
   const me = authUser(req);
   if (!me) return sendJson(res, 401, { error: 'unauthorized' });
+  if (me.status === 'banned') return sendJson(res, 403, { error: 'banned' });
+
+  // ---------- لوحة المالك (Owner) ----------
+  if (route === '/api/admin/users' && req.method === 'GET') {
+    if (!requireOwner(res, me)) return;
+    const rows = db.prepare(`
+      SELECT u.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id=u.id) AS groups_count,
+             (SELECT COUNT(*) FROM messages m WHERE m.sender_id=u.id) AS messages_count
+      FROM users u ORDER BY (u.role='owner') DESC, u.created_at ASC
+    `).all();
+    return sendJson(res, 200, {
+      users: rows.map((u) => ({ ...publicUser(u), groups_count: u.groups_count, messages_count: u.messages_count })),
+    });
+  }
+
+  const adminUserMatch = /^\/api\/admin\/users\/(\d+)\/(ban|unban)$/.exec(route);
+  if (adminUserMatch && req.method === 'POST') {
+    if (!requireOwner(res, me)) return;
+    const targetId = parseInt(adminUserMatch[1], 10);
+    const action = adminUserMatch[2];
+    const target = db.prepare('SELECT * FROM users WHERE id=?').get(targetId);
+    if (!target) return sendJson(res, 404, { error: 'user_not_found' });
+    if (target.id === me.id) return sendJson(res, 400, { error: 'cannot_ban_self' });
+    if (target.role === 'owner' || matchesOwnerIdentifier(target)) return sendJson(res, 400, { error: 'cannot_ban_owner' });
+    const newStatus = action === 'ban' ? 'banned' : 'active';
+    db.prepare('UPDATE users SET status=? WHERE id=?').run(newStatus, target.id);
+    target.status = newStatus;
+    if (newStatus === 'banned') {
+      const set = wsByUser.get(target.id);
+      if (set) { for (const ws of set) { try { ws.close(4403, 'banned'); } catch (e) {} } wsByUser.delete(target.id); }
+    }
+    return sendJson(res, 200, { ok: true, user: publicUser(target) });
+  }
+
+  if (route === '/api/admin/groups' && req.method === 'GET') {
+    if (!requireOwner(res, me)) return;
+    const rows = db.prepare(`
+      SELECT g.id, g.name, g.created_by, g.created_at, u.username AS creator_name,
+             (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) AS member_count,
+             (SELECT COUNT(*) FROM messages m WHERE m.group_id=g.id) AS message_count,
+             (SELECT body FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_body,
+             (SELECT created_at FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_at
+      FROM groups g LEFT JOIN users u ON u.id=g.created_by
+      ORDER BY last_at DESC, g.id DESC
+    `).all();
+    return sendJson(res, 200, { groups: rows });
+  }
+
+  const adminGroupMessagesMatch = /^\/api\/admin\/groups\/(\d+)\/messages$/.exec(route);
+  if (adminGroupMessagesMatch && req.method === 'GET') {
+    if (!requireOwner(res, me)) return;
+    const groupId = parseInt(adminGroupMessagesMatch[1], 10);
+    const group = db.prepare('SELECT * FROM groups WHERE id=?').get(groupId);
+    if (!group) return sendJson(res, 404, { error: 'group_not_found' });
+    const after = parseInt(url.searchParams.get('after') || '0', 10) || 0;
+    const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10) || 100));
+    const msgs = db.prepare('SELECT * FROM messages WHERE group_id=? AND id>? ORDER BY id ASC LIMIT ?').all(groupId, after, limit);
+    const readMap = groupReadMap(groupId);
+    const memberIds = groupMembers(groupId).map((u) => u.id);
+    return sendJson(res, 200, { messages: msgs.map((m) => groupMessageJson(m, group, me, readMap, memberIds)) });
+  }
 
   // البحث عن مستخدم بالاسم أو البريد أو الهاتف
   if (route === '/api/users' && req.method === 'GET') {
@@ -601,8 +711,9 @@ wss.on('connection', (ws, req) => {
   const url = new URL(req.url, 'http://localhost');
   const auth = verifyToken(url.searchParams.get('token') || '');
   if (!auth) { ws.close(4401, 'unauthorized'); return; }
-  const user = db.prepare('SELECT id, username FROM users WHERE id=?').get(auth.uid);
+  const user = db.prepare('SELECT id, username, status FROM users WHERE id=?').get(auth.uid);
   if (!user) { ws.close(4401, 'unauthorized'); return; }
+  if (user.status === 'banned') { ws.close(4403, 'banned'); return; }
 
   if (!wsByUser.has(user.id)) wsByUser.set(user.id, new Set());
   wsByUser.get(user.id).add(ws);

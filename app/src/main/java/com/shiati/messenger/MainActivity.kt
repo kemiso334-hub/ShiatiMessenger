@@ -137,6 +137,12 @@ class MainActivity : AppCompatActivity() {
         actions.addView(searchBtn)
         val groupBtn = actionButton("مجموعة جديدة") { showCreateGroupDialog() }
         actions.addView(groupBtn)
+        if (SessionStore.isOwner(this)) {
+            val adminBtn = actionButton("لوحة المالك") {
+                startActivity(Intent(this@MainActivity, AdminActivity::class.java))
+            }
+            actions.addView(adminBtn)
+        }
         val logoutBtn = actionButton("تسجيل الخروج") {
             MessengerWs.disconnect()
             SessionStore.clear(this@MainActivity)

@@ -123,8 +123,54 @@ async function authUser(request, env) {
   if (!match) return null;
   const data = await verifyToken(env, match[1]);
   if (!data) return null;
-  const user = await env.DB.prepare("SELECT id, username, email, phone FROM users WHERE id=?").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(data.uid).first();
   return user || null;
+}
+
+// ---------- المالك والحظر والتحقق ----------
+function ownerIdentifier(env) {
+  return String((env && env.OWNER_IDENTIFIER) || "").trim().toLowerCase();
+}
+function matchesOwnerIdentifier(env, u) {
+  const ownerId = ownerIdentifier(env);
+  if (!ownerId || !u) return false;
+  if (u.email && u.email.toLowerCase() === ownerId) return true;
+  if (u.phone && normalizePhone(u.phone) === normalizePhone(ownerId)) return true;
+  if (u.username && u.username.toLowerCase() === ownerId) return true;
+  return false;
+}
+async function ensureOwnerRole(env, u) {
+  if (u && u.role !== "owner" && matchesOwnerIdentifier(env, u)) {
+    await env.DB.prepare("UPDATE users SET role='owner' WHERE id=?").bind(u.id).run();
+    u.role = "owner";
+  }
+  return u;
+}
+async function isOwnerUser(env, u) {
+  if (!u) return false;
+  await ensureOwnerRole(env, u);
+  return u.role === "owner" || matchesOwnerIdentifier(env, u);
+}
+
+let schemaPromise = null;
+function ensureSchema(env) {
+  if (!schemaPromise) {
+    schemaPromise = (async () => {
+      // محاولة إضافة كل عمود على حدة (تجاهل "العمود موجود" أدناه) — لا اعتماد على PRAGMA
+      const alters = [
+        "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'",
+        "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+        "ALTER TABLE users ADD COLUMN contact_verified INTEGER NOT NULL DEFAULT 0",
+      ];
+      for (const sql of alters) {
+        try { await env.DB.prepare(sql).run(); } catch (e) {}
+      }
+      try {
+        await env.DB.prepare("UPDATE users SET contact_verified=1 WHERE (email IS NOT NULL OR phone IS NOT NULL) AND contact_verified=0").run();
+      } catch (e) {}
+    })();
+  }
+  return schemaPromise;
 }
 
 // ---------- الهويات: اسم مستخدم / بريد / هاتف ----------
@@ -183,7 +229,12 @@ async function pushToUsers(env, userIds, obj) {
 
 // ---------- مجموعات: مساعدات ----------
 function publicUser(user) {
-  return { id: user.id, username: user.username, email: user.email || null, phone: user.phone || null };
+  return {
+    id: user.id, username: user.username, email: user.email || null, phone: user.phone || null,
+    role: user.role || "user", status: user.status || "active",
+    contact_verified: !!(user.contact_verified || user.email || user.phone),
+    created_at: user.created_at || null,
+  };
 }
 async function getGroupOrNull(env, groupId, meId) {
   const group = await env.DB.prepare("SELECT * FROM groups WHERE id=?").bind(groupId).first();
@@ -258,6 +309,7 @@ export class ChatHub extends DurableObject {
 }
 
 async function handle(request, env) {
+    await ensureSchema(env);
     const url = new URL(request.url);
     const route = url.pathname;
 
@@ -279,8 +331,9 @@ async function handle(request, env) {
     if (route === "/ws") {
       const data = await verifyToken(env, url.searchParams.get("token") || "");
       if (!data) return new Response("unauthorized", { status: 401 });
-      const user = await env.DB.prepare("SELECT id FROM users WHERE id=?").bind(data.uid).first();
+      const user = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(data.uid).first();
       if (!user) return new Response("unauthorized", { status: 401 });
+      if (user.status === "banned") return new Response("banned", { status: 403 });
       const id = env.HUB.idFromName("user:" + user.id);
       const stub = env.HUB.get(id);
       return stub.fetch(request);
@@ -307,6 +360,8 @@ async function handle(request, env) {
         else if (c.type === "phone") { phone = c.value; username = ""; }
       }
       if (!username && !email && !phone) return jsonResponse({ error: "missing_identifier" }, 400);
+      // التسجيل باسم مستخدم فقط ممنوع: البريد الإلكتروني أو رقم الهاتف إلزامي واحد منهما على الأقل
+      if (!email && !phone) return jsonResponse({ error: "email_or_phone_required" }, 400);
       if (username && !USERNAME_RE.test(username)) return jsonResponse({ error: "invalid_username" }, 400);
       if (email && !EMAIL_RE.test(email)) return jsonResponse({ error: "invalid_email" }, 400);
       if (phone && !/^\+?[0-9]{7,15}$/.test(phone)) return jsonResponse({ error: "invalid_phone" }, 400);
@@ -324,11 +379,20 @@ async function handle(request, env) {
         return jsonResponse({ error: "phone_taken" }, 409);
       }
       const { salt, hash } = await hashPassword(password);
+      let role = "user";
+      if (matchesOwnerIdentifier(env, { username, email, phone })) role = "owner";
+      else if (!ownerIdentifier(env)) {
+        const existingOwner = await env.DB.prepare("SELECT id FROM users WHERE role='owner' LIMIT 1").first();
+        if (!existingOwner) role = "owner";
+      }
       const info = await env.DB.prepare(
-        "INSERT INTO users(username, email, phone, pass_hash, salt, created_at) VALUES(?,?,?,?,?,?)"
-      ).bind(username, email, phone, hash, salt, Date.now()).run();
+        "INSERT INTO users(username, email, phone, pass_hash, salt, created_at, role, status, contact_verified) VALUES(?,?,?,?,?,?,?,?,?)"
+      ).bind(username, email, phone, hash, salt, Date.now(), role, "active", (email || phone) ? 1 : 0).run();
       const userId = info.meta.last_row_id;
-      return jsonResponse({ token: await signToken(env, userId, username), username, email, phone }, 201);
+      return jsonResponse({
+        token: await signToken(env, userId, username), username, email, phone,
+        role, status: "active", contact_verified: !!(email || phone),
+      }, 201);
     }
 
     if (route === "/api/login" && request.method === "POST") {
@@ -341,16 +405,82 @@ async function handle(request, env) {
       if (!user || !(await verifyPassword(password, user.salt, user.pass_hash))) {
         return jsonResponse({ error: "invalid_credentials" }, 401);
       }
+      if (user.status === "banned") return jsonResponse({ error: "banned" }, 403);
+      await ensureOwnerRole(env, user);
       return jsonResponse({
         token: await signToken(env, user.id, user.username),
         username: user.username,
         email: user.email || null,
         phone: user.phone || null,
+        role: user.role || "user", status: user.status || "active",
+        contact_verified: !!(user.contact_verified || user.email || user.phone),
       });
     }
 
     const me = await authUser(request, env);
     if (!me) return jsonResponse({ error: "unauthorized" }, 401);
+    if (me.status === "banned") return jsonResponse({ error: "banned" }, 403);
+
+    // ---------- لوحة المالك (Owner) ----------
+    if (route === "/api/admin/users" && request.method === "GET") {
+      if (!(await isOwnerUser(env, me))) return jsonResponse({ error: "forbidden_admin" }, 403);
+      const rows = await env.DB.prepare(`
+        SELECT u.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id=u.id) AS groups_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.sender_id=u.id) AS messages_count
+        FROM users u ORDER BY (u.role='owner') DESC, u.created_at ASC
+      `).all();
+      return jsonResponse({
+        users: (rows.results || []).map((u) => ({ ...publicUser(u), groups_count: u.groups_count, messages_count: u.messages_count })),
+      });
+    }
+
+    const adminUserMatch = /^\/api\/admin\/users\/(\d+)\/(ban|unban)$/.exec(route);
+    if (adminUserMatch && request.method === "POST") {
+      if (!(await isOwnerUser(env, me))) return jsonResponse({ error: "forbidden_admin" }, 403);
+      const targetId = parseInt(adminUserMatch[1], 10);
+      const action = adminUserMatch[2];
+      const target = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(targetId).first();
+      if (!target) return jsonResponse({ error: "user_not_found" }, 404);
+      if (target.id === me.id) return jsonResponse({ error: "cannot_ban_self" }, 400);
+      if (target.role === "owner" || matchesOwnerIdentifier(env, target)) return jsonResponse({ error: "cannot_ban_owner" }, 400);
+      const newStatus = action === "ban" ? "banned" : "active";
+      await env.DB.prepare("UPDATE users SET status=? WHERE id=?").bind(newStatus, target.id).run();
+      target.status = newStatus;
+      return jsonResponse({ ok: true, user: publicUser(target) });
+    }
+
+    if (route === "/api/admin/groups" && request.method === "GET") {
+      if (!(await isOwnerUser(env, me))) return jsonResponse({ error: "forbidden_admin" }, 403);
+      const rows = await env.DB.prepare(`
+        SELECT g.id, g.name, g.created_by, g.created_at, u.username AS creator_name,
+               (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) AS member_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.group_id=g.id) AS message_count,
+               (SELECT body FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_body,
+               (SELECT created_at FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_at
+        FROM groups g LEFT JOIN users u ON u.id=g.created_by
+        ORDER BY last_at DESC, g.id DESC
+      `).all();
+      return jsonResponse({ groups: rows.results || [] });
+    }
+
+    const adminGroupMessagesMatch = /^\/api\/admin\/groups\/(\d+)\/messages$/.exec(route);
+    if (adminGroupMessagesMatch && request.method === "GET") {
+      if (!(await isOwnerUser(env, me))) return jsonResponse({ error: "forbidden_admin" }, 403);
+      const groupId = parseInt(adminGroupMessagesMatch[1], 10);
+      const group = await env.DB.prepare("SELECT * FROM groups WHERE id=?").bind(groupId).first();
+      if (!group) return jsonResponse({ error: "group_not_found" }, 404);
+      const after = parseInt(url.searchParams.get("after") || "0", 10) || 0;
+      const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get("limit") || "100", 10) || 100));
+      const rows = await env.DB.prepare(
+        "SELECT * FROM messages WHERE group_id=? AND id>? ORDER BY id ASC LIMIT ?"
+      ).bind(groupId, after, limit).all();
+      const readMap = await groupReadMap(env, groupId);
+      const members = await groupMembers(env, groupId);
+      const memberIds = members.map((u) => u.id);
+      const messages = [];
+      for (const m of (rows.results || [])) messages.push(await groupMessageJson(env, m, group, me, readMap, memberIds));
+      return jsonResponse({ messages });
+    }
 
     if (route === "/api/users" && request.method === "GET") {
       const q = (url.searchParams.get("q") || "").trim();
