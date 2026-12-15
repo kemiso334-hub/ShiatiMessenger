@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -30,6 +31,7 @@ class ChatActivity : AppCompatActivity() {
     private lateinit var scrollView: ScrollView
     private lateinit var inputField: EditText
     private lateinit var statusText: TextView
+    private lateinit var emojiPanel: ScrollView
 
     private val wsListener = object : MessengerWs.Listener {
         override fun onNewMessage(message: ChatMessage) {
@@ -212,6 +214,23 @@ class ChatActivity : AppCompatActivity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val emojiBtn = Button(this).apply {
+            text = "😀"
+            textSize = 20f
+            isAllCaps = false
+            background = roundedBg(Color.parseColor("#F3F8F4"), 14)
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, dp(8), 0)
+            layoutParams = lp
+            setOnClickListener {
+                emojiPanel.visibility = if (emojiPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                if (emojiPanel.visibility == View.VISIBLE) scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+        inputRow.addView(emojiBtn)
         inputRow.addView(inputField)
         val sendBtn = Button(this).apply {
             text = "إرسال"
@@ -228,6 +247,8 @@ class ChatActivity : AppCompatActivity() {
             setOnClickListener { onSend() }
         }
         inputRow.addView(sendBtn)
+        emojiPanel = buildEmojiPanel()
+        root.addView(emojiPanel)
         root.addView(inputRow)
 
         // مع edge-to-edge (targetSdk 35) لا يكفي adjustResize وحده:
@@ -396,6 +417,59 @@ class ChatActivity : AppCompatActivity() {
         ApiClient.markRead(this, peer,
             onOk = { runOnUiThread { renderAll() } },
             onErr = {})
+    }
+
+    /** لوحة رموز تعبيرية بأقسام كثيرة — الضغط على رمز يُدرجه في حقل الإدخال. */
+    private fun buildEmojiPanel(): ScrollView {
+        val categories: List<Pair<String, String>> = listOf(
+            "وجوه" to "😀 😁 😂 🤣 😊 😍 😘 😎 🤩 🥳 😏 😌 😴 🤤 😜 🤪 😝 🤑 🤗 🤔 🤨 😐 😑 😶 🙄 😒 😔 😕 🙃 🫠 🥲 😢 😭 😤 😡 🥵 🥶 😱 😨 😰 😥 😓 🤯 🥴 😵 🤠",
+            "إيماءات اليد" to "👍 👎 👏 🙌 👐 🤲 🤝 👌 🤌 🤏 ✌️ 🤞 🤟 🤘 👈 👉 👆 👇 ☝️ ✋ 🤚 🖐️ 🖖 👋 🤙 💪 🙏 ✍️ 💅 🤳",
+            "قلوب ولمعان" to "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 ⭐ 🔥 ✨ 💯",
+            "حيوانات وطبيعة" to "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🐦 🦆 🦅 🦉 🐝 🐛 🦋 🐌 🐞 🐜 🦟 🦗 🐢 🐍 🦎 🐙 🦑 🦐 🦀 🐠 🐟 🐬 🐳 🌵 🌲 🌴 🌿 ☘️ 🍀 🌹 🌺 🌻 🌷 🌸 💐 🍄 🌍 🌙 ☀️ 🌈 ⚡ 💧 ❄️",
+            "طعام وشراب" to "🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🍆 🥑 🥦 🥒 🌶️ 🌽 🥕 🧄 🧅 🥔 🍞 🥐 🧀 🍳 🍔 🍟 🍕 🌭 🥪 🌮 🌯 🍿 🍩 🍪 🎂 🍰 🧁 🍫 🍬 🍭 ☕ 🍵 🧃 🥤 🍺 🍷",
+            "أشياء ونشاطات" to "📱 💻 ⌚ 📷 💡 🔑 🔨 ⚙️ ✂️ 📌 📎 ✏️ 📝 📚 📖 🔍 🔒 🔓 💰 💳 💎 ⚖️ 🛠️ 🎧 🎮 🎲 🎯 🏆 🥇 ⚽ 🏀 🎾 🚗 🚕 🚌 🚲 ✈️ 🚀 🏠 🏥 🏫 🌉 🎓 💼 📞 💬",
+            "أعلام" to "🇮🇶 🇸🇦 🇦🇪 🇰🇼 🇶🇦 🇧🇭 🇴🇲 🇾🇪 🇪🇬 🇯🇴 🇱🇧 🇸🇾 🇲🇦 🇩🇿 🇹🇳 🇱🇾 🇸🇩 🇵🇸 🇺🇸 🇬🇧 🇹🇷 🇮🇷 🇫🇷 🇩🇪 🇨🇳 🇯🇵"
+        )
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(10))
+            setBackgroundColor(Color.WHITE)
+        }
+        for ((title, emojis) in categories) {
+            container.addView(TextView(this).apply {
+                text = title
+                textSize = 13f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor("#0B6B44"))
+                setPadding(0, dp(8), 0, dp(4))
+            })
+            val grid = GridLayout(this).apply { columnCount = 8 }
+            for (e in emojis.trim().split(Regex("\\s+"))) {
+                if (e.isEmpty()) continue
+                grid.addView(TextView(this).apply {
+                    text = e
+                    textSize = 24f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(4), dp(6), dp(4), dp(6))
+                    layoutParams = GridLayout.LayoutParams().apply {
+                        width = dp(44)
+                        height = dp(44)
+                    }
+                    setOnClickListener {
+                        inputField.append(e)
+                        inputField.requestFocus()
+                    }
+                })
+            }
+            container.addView(grid)
+        }
+        return ScrollView(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(200)
+            )
+            addView(container)
+        }
     }
 
     private fun onBubbleLongPress(m: ChatMessage, mine: Boolean) {
