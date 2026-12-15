@@ -3,7 +3,8 @@ import { DurableObject } from "cloudflare:workers";
 /**
  * Shiati Messenger — خادم Cloudflare Workers + D1 + Durable Object للدفع الفوري.
  * نفس واجهات خادم Node تماماً: /health, /api/register, /api/login, /api/users,
- * /api/conversations, /api/messages (GET/POST), /api/messages/read, /ws
+ * /api/conversations, /api/groups (+members/messages/read), /api/messages, /ws
+ * الحسابات: اسم مستخدم و/أو بريد و/أو هاتف (أيٌّ منها للدخول).
  */
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_MESSAGE_CHARS = 2000;
@@ -122,8 +123,51 @@ async function authUser(request, env) {
   if (!match) return null;
   const data = await verifyToken(env, match[1]);
   if (!data) return null;
-  const user = await env.DB.prepare("SELECT id, username FROM users WHERE id=?").bind(data.uid).first();
+  const user = await env.DB.prepare("SELECT id, username, email, phone FROM users WHERE id=?").bind(data.uid).first();
   return user || null;
+}
+
+// ---------- الهويات: اسم مستخدم / بريد / هاتف ----------
+const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function normalizePhone(raw) {
+  return String(raw || "").replace(/[\s-]/g, "").trim();
+}
+function classifyIdentifier(raw) {
+  const v = String(raw || "").trim();
+  if (v.includes("@")) return { type: "email", value: v.toLowerCase() };
+  const phoneish = normalizePhone(v);
+  if (/^\+?[0-9]{7,15}$/.test(phoneish) && !/[a-zA-Z_]/.test(v)) return { type: "phone", value: phoneish };
+  return { type: "username", value: v };
+}
+async function findUserByIdentifier(env, raw) {
+  const c = classifyIdentifier(raw);
+  let user = null;
+  if (c.type === "email") {
+    user = await env.DB.prepare("SELECT * FROM users WHERE email=?").bind(c.value).first();
+  } else if (c.type === "phone") {
+    user = await env.DB.prepare("SELECT * FROM users WHERE phone=?").bind(c.value).first();
+  }
+  if (!user) user = await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(String(raw).trim()).first();
+  if (!user && c.type === "username") {
+    user = await env.DB.prepare("SELECT * FROM users WHERE email=?").bind(c.value.toLowerCase()).first();
+  }
+  return user || null;
+}
+function sanitizeHandle(base) {
+  let h = String(base || "user").toLowerCase().replace(/[^a-z0-9_]/g, "_").replace(/^_+|_+$/g, "");
+  if (h.length < 3) h = (h + "___").slice(0, 3);
+  return h.slice(0, 20);
+}
+async function uniqueUsername(env, base) {
+  let candidate = sanitizeHandle(base);
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const taken = await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE").bind(candidate).first();
+    if (!taken) return candidate;
+    const suffix = String(Math.floor(1000 + Math.random() * 9000));
+    candidate = (sanitizeHandle(base).slice(0, 16) + suffix).slice(0, 20);
+  }
+  return candidate;
 }
 
 async function pushToUser(env, userId, obj) {
@@ -131,10 +175,59 @@ async function pushToUser(env, userId, obj) {
     const id = env.HUB.idFromName("user:" + userId);
     const stub = env.HUB.get(id);
     await stub.fetch("https://hub/push", { method: "POST", body: JSON.stringify(obj) });
-  } catch (e) { /* المستخدم غير متصل */ }
+  } catch (e) {}
+}
+async function pushToUsers(env, userIds, obj) {
+  for (const id of userIds) await pushToUser(env, id, obj);
 }
 
-const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
+// ---------- مجموعات: مساعدات ----------
+function publicUser(user) {
+  return { id: user.id, username: user.username, email: user.email || null, phone: user.phone || null };
+}
+async function getGroupOrNull(env, groupId, meId) {
+  const group = await env.DB.prepare("SELECT * FROM groups WHERE id=?").bind(groupId).first();
+  if (!group) return null;
+  const member = await env.DB.prepare(
+    "SELECT user_id FROM group_members WHERE group_id=? AND user_id=?").bind(groupId, meId).first();
+  return member ? group : null;
+}
+async function groupMembers(env, groupId) {
+  const rows = await env.DB.prepare(`
+    SELECT u.id, u.username, u.email, u.phone FROM group_members gm
+    JOIN users u ON u.id = gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at ASC
+  `).bind(groupId).all();
+  return rows.results || [];
+}
+async function groupReadMap(env, groupId) {
+  const rows = await env.DB.prepare(
+    "SELECT user_id, last_read_id FROM group_reads WHERE group_id=?").bind(groupId).all();
+  const map = new Map((rows.results || []).map((r) => [r.user_id, r.last_read_id]));
+  return map;
+}
+function isGroupMessageRead(m, readMap, memberIds) {
+  for (const uid of memberIds) {
+    if (uid === m.sender_id) continue;
+    if ((readMap.get(uid) || 0) < m.id) return false;
+  }
+  return true;
+}
+async function groupMessageJson(env, m, group, me, readMap, memberIds) {
+  const sender = await env.DB.prepare("SELECT username FROM users WHERE id=?").bind(m.sender_id).first();
+  let read;
+  if (m.sender_id === me.id) read = isGroupMessageRead(m, readMap, memberIds);
+  else read = (readMap.get(me.id) || 0) >= m.id;
+  return {
+    id: m.id,
+    from: sender ? sender.username : "",
+    to: null,
+    groupId: group.id,
+    groupName: group.name,
+    body: m.body,
+    created_at: m.created_at,
+    read,
+  };
+}
 
 export class ChatHub extends DurableObject {
   async fetch(request) {
@@ -164,8 +257,7 @@ export class ChatHub extends DurableObject {
   }
 }
 
-export default {
-  async fetch(request, env) {
+async function handle(request, env) {
     const url = new URL(request.url);
     const route = url.pathname;
 
@@ -184,7 +276,6 @@ export default {
       return jsonResponse({ ok: true });
     }
 
-    // WebSocket: تحقق من الرمز ثم حوّل للمخزن الدائم الخاص بالمستخدم
     if (route === "/ws") {
       const data = await verifyToken(env, url.searchParams.get("token") || "");
       if (!data) return new Response("unauthorized", { status: 401 });
@@ -199,34 +290,63 @@ export default {
       let body = null;
       try { body = await request.json(); } catch (e) {}
       if (!body) return jsonResponse({ error: "invalid_json" }, 400);
-      const username = String(body.username || "").trim();
       const password = String(body.password || "");
-      if (!USERNAME_RE.test(username)) return jsonResponse({ error: "invalid_username" }, 400);
+      let username = body.username ? String(body.username).trim() : "";
+      let email = body.email ? String(body.email).trim().toLowerCase() : null;
+      let phone = body.phone ? normalizePhone(body.phone) : null;
+      const identifier = body.identifier ? String(body.identifier).trim() : "";
+      if (identifier && !username && !email && !phone) {
+        const c = classifyIdentifier(identifier);
+        if (c.type === "email") email = c.value;
+        else if (c.type === "phone") phone = c.value;
+        else username = c.value;
+      }
+      if (username && !email && !phone) {
+        const c = classifyIdentifier(username);
+        if (c.type === "email") { email = c.value; username = ""; }
+        else if (c.type === "phone") { phone = c.value; username = ""; }
+      }
+      if (!username && !email && !phone) return jsonResponse({ error: "missing_identifier" }, 400);
+      if (username && !USERNAME_RE.test(username)) return jsonResponse({ error: "invalid_username" }, 400);
+      if (email && !EMAIL_RE.test(email)) return jsonResponse({ error: "invalid_email" }, 400);
+      if (phone && !/^\+?[0-9]{7,15}$/.test(phone)) return jsonResponse({ error: "invalid_phone" }, 400);
       if (password.length < 6) return jsonResponse({ error: "password_too_short" }, 400);
-      const existing = await env.DB.prepare(
-        "SELECT id FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
-      if (existing) return jsonResponse({ error: "username_taken" }, 409);
+      if (!username) {
+        username = await uniqueUsername(env, email ? email.split("@")[0] : "user" + phone.slice(-6));
+      }
+      if (await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE").bind(username).first()) {
+        return jsonResponse({ error: "username_taken" }, 409);
+      }
+      if (email && await env.DB.prepare("SELECT id FROM users WHERE email=?").bind(email).first()) {
+        return jsonResponse({ error: "email_taken" }, 409);
+      }
+      if (phone && await env.DB.prepare("SELECT id FROM users WHERE phone=?").bind(phone).first()) {
+        return jsonResponse({ error: "phone_taken" }, 409);
+      }
       const { salt, hash } = await hashPassword(password);
       const info = await env.DB.prepare(
-        "INSERT INTO users(username, pass_hash, salt, created_at) VALUES(?,?,?,?)"
-      ).bind(username, hash, salt, Date.now()).run();
+        "INSERT INTO users(username, email, phone, pass_hash, salt, created_at) VALUES(?,?,?,?,?,?)"
+      ).bind(username, email, phone, hash, salt, Date.now()).run();
       const userId = info.meta.last_row_id;
-      return jsonResponse({ token: await signToken(env, userId, username), username }, 201);
+      return jsonResponse({ token: await signToken(env, userId, username), username, email, phone }, 201);
     }
 
     if (route === "/api/login" && request.method === "POST") {
       let body = null;
       try { body = await request.json(); } catch (e) {}
       if (!body) return jsonResponse({ error: "invalid_json" }, 400);
-      const username = String(body.username || "").trim();
+      const identifier = String(body.identifier || body.username || "").trim();
       const password = String(body.password || "");
-      const user = await env.DB.prepare(
-        "SELECT id, username, pass_hash, salt FROM users WHERE username=? COLLATE NOCASE"
-      ).bind(username).first();
+      const user = await findUserByIdentifier(env, identifier);
       if (!user || !(await verifyPassword(password, user.salt, user.pass_hash))) {
         return jsonResponse({ error: "invalid_credentials" }, 401);
       }
-      return jsonResponse({ token: await signToken(env, user.id, user.username), username: user.username });
+      return jsonResponse({
+        token: await signToken(env, user.id, user.username),
+        username: user.username,
+        email: user.email || null,
+        phone: user.phone || null,
+      });
     }
 
     const me = await authUser(request, env);
@@ -235,22 +355,27 @@ export default {
     if (route === "/api/users" && request.method === "GET") {
       const q = (url.searchParams.get("q") || "").trim();
       const like = "%" + q.replace(/[%_]/g, "\\$&") + "%";
-      const rows = await env.DB.prepare(
-        "SELECT username, created_at FROM users WHERE username LIKE ? ESCAPE '\\' AND id != ? ORDER BY username LIMIT 20"
-      ).bind(like, me.id).all();
+      const phoneLike = "%" + normalizePhone(q) + "%";
+      const rows = await env.DB.prepare(`
+        SELECT username, email, phone, created_at FROM users
+        WHERE (username LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR phone LIKE ? ESCAPE '\\') AND id != ?
+        ORDER BY username LIMIT 20
+      `).bind(like, like.toLowerCase(), phoneLike, me.id).all();
       return jsonResponse({
-        users: (rows.results || []).map((r) => ({ username: r.username, created_at: r.created_at })),
+        users: (rows.results || []).map((r) => ({
+          username: r.username, email: r.email || null, phone: r.phone || null, created_at: r.created_at,
+        })),
       });
     }
 
     if (route === "/api/conversations" && request.method === "GET") {
       const rows = await env.DB.prepare(`
         SELECT u.id AS peer_id, u.username AS peer_name,
-               (SELECT body FROM messages m WHERE (m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id) ORDER BY m.id DESC LIMIT 1) AS last_body,
-               (SELECT created_at FROM messages m WHERE (m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id) ORDER BY m.id DESC LIMIT 1) AS last_at,
-               (SELECT COUNT(*) FROM messages m WHERE m.sender_id=u.id AND m.recipient_id=? AND m.read_at IS NULL) AS unread
+               (SELECT body FROM messages m WHERE m.group_id IS NULL AND ((m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id)) ORDER BY m.id DESC LIMIT 1) AS last_body,
+               (SELECT created_at FROM messages m WHERE m.group_id IS NULL AND ((m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id)) ORDER BY m.id DESC LIMIT 1) AS last_at,
+               (SELECT COUNT(*) FROM messages m WHERE m.group_id IS NULL AND m.sender_id=u.id AND m.recipient_id=? AND m.read_at IS NULL) AS unread
         FROM users u
-        WHERE EXISTS (SELECT 1 FROM messages m WHERE (m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id))
+        WHERE EXISTS (SELECT 1 FROM messages m WHERE m.group_id IS NULL AND ((m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id)))
         ORDER BY last_at DESC
       `).bind(me.id, me.id, me.id, me.id, me.id, me.id, me.id).all();
       return jsonResponse({
@@ -263,16 +388,146 @@ export default {
       });
     }
 
+    const groupMatch = /^\/api\/groups(?:\/(\d+))?(?:\/(members|messages|read))?$/.exec(route);
+
+    if (route === "/api/groups" && request.method === "POST") {
+      let body = null;
+      try { body = await request.json(); } catch (e) {}
+      if (!body) return jsonResponse({ error: "invalid_json" }, 400);
+      const name = String(body.name || "").trim();
+      if (!name || name.length > 50) return jsonResponse({ error: "invalid_group_name" }, 400);
+      const rawMembers = Array.isArray(body.members) ? body.members : [];
+      const memberIds = [];
+      const seen = new Set([me.id]);
+      for (const raw of rawMembers) {
+        const u = await findUserByIdentifier(env, String(raw || "").trim());
+        if (!u) return jsonResponse({ error: "user_not_found" }, 404);
+        if (!seen.has(u.id)) { seen.add(u.id); memberIds.push(u.id); }
+      }
+      const now = Date.now();
+      const info = await env.DB.prepare(
+        "INSERT INTO groups(name, created_by, created_at) VALUES(?,?,?)"
+      ).bind(name, me.id, now).run();
+      const gid = info.meta.last_row_id;
+      const ins = env.DB.prepare("INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at) VALUES(?,?,?)");
+      await ins.bind(gid, me.id, now).run();
+      for (const uid of memberIds) await ins.bind(gid, uid, now).run();
+      const members = await groupMembers(env, gid);
+      return jsonResponse({ id: gid, name, members: members.map((u) => u.username) }, 201);
+    }
+
+    if (route === "/api/groups" && request.method === "GET") {
+      const rows = await env.DB.prepare(`
+        SELECT g.id, g.name,
+               (SELECT body FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_body,
+               (SELECT created_at FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_at,
+               (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) AS member_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.group_id=g.id AND m.sender_id != ?
+                 AND m.id > COALESCE((SELECT last_read_id FROM group_reads gr WHERE gr.group_id=g.id AND gr.user_id=?), 0)) AS unread
+        FROM groups g JOIN group_members gm ON gm.group_id=g.id AND gm.user_id=?
+        ORDER BY last_at DESC, g.id DESC
+      `).bind(me.id, me.id, me.id).all();
+      return jsonResponse({
+        groups: (rows.results || []).map((g) => ({
+          id: g.id, name: g.name, last_body: g.last_body, last_at: g.last_at,
+          unread: g.unread, member_count: g.member_count,
+        })),
+      });
+    }
+
+    if (groupMatch && groupMatch[1]) {
+      const groupId = parseInt(groupMatch[1], 10);
+      const sub = groupMatch[2] || "";
+
+      if (sub === "" && request.method === "GET") {
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "group_not_found" }, 404);
+        const members = await groupMembers(env, groupId);
+        return jsonResponse({ id: group.id, name: group.name, members: members.map((u) => u.username) });
+      }
+
+      if (sub === "members" && request.method === "GET") {
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        const members = await groupMembers(env, groupId);
+        return jsonResponse({ members: members.map(publicUser) });
+      }
+
+      if (sub === "members" && request.method === "POST") {
+        let body = null;
+        try { body = await request.json(); } catch (e) {}
+        if (!body) return jsonResponse({ error: "invalid_json" }, 400);
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        const target = await findUserByIdentifier(env, String(body.username || body.identifier || "").trim());
+        if (!target) return jsonResponse({ error: "user_not_found" }, 404);
+        await env.DB.prepare("INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at) VALUES(?,?,?)")
+          .bind(groupId, target.id, Date.now()).run();
+        const members = await groupMembers(env, groupId);
+        return jsonResponse({ members: members.map((u) => u.username) });
+      }
+
+      if (sub === "messages" && request.method === "GET") {
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        const after = parseInt(url.searchParams.get("after") || "0", 10) || 0;
+        const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get("limit") || "100", 10) || 100));
+        const rows = await env.DB.prepare(
+          "SELECT * FROM messages WHERE group_id=? AND id>? ORDER BY id ASC LIMIT ?"
+        ).bind(groupId, after, limit).all();
+        const readMap = await groupReadMap(env, groupId);
+        const members = await groupMembers(env, groupId);
+        const memberIds = members.map((u) => u.id);
+        const messages = [];
+        for (const m of (rows.results || [])) messages.push(await groupMessageJson(env, m, group, me, readMap, memberIds));
+        return jsonResponse({ messages });
+      }
+
+      if (sub === "messages" && request.method === "POST") {
+        let body = null;
+        try { body = await request.json(); } catch (e) {}
+        if (!body) return jsonResponse({ error: "invalid_json" }, 400);
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        const text = String(body.body || "").trim();
+        if (!text) return jsonResponse({ error: "invalid_message" }, 400);
+        if (text.length > MAX_MESSAGE_CHARS) return jsonResponse({ error: "message_too_long" }, 400);
+        const now = Date.now();
+        const info = await env.DB.prepare(
+          "INSERT INTO messages(sender_id, recipient_id, group_id, body, created_at) VALUES(?,NULL,?,?,?)"
+        ).bind(me.id, groupId, text, now).run();
+        const row = await env.DB.prepare("SELECT * FROM messages WHERE id=?").bind(info.meta.last_row_id).first();
+        const members = await groupMembers(env, groupId);
+        const message = await groupMessageJson(env, row, group, me, await groupReadMap(env, groupId), members.map((u) => u.id));
+        await pushToUsers(env, members.filter((u) => u.id !== me.id).map((u) => u.id), { type: "message", message });
+        return jsonResponse(message, 201);
+      }
+
+      if (sub === "read" && request.method === "POST") {
+        const group = await getGroupOrNull(env, groupId, me.id);
+        if (!group) return jsonResponse({ error: "not_group_member" }, 403);
+        const maxRow = await env.DB.prepare(
+          "SELECT COALESCE(MAX(id),0) AS mx FROM messages WHERE group_id=?").bind(groupId).first();
+        await env.DB.prepare(`
+          INSERT INTO group_reads(group_id, user_id, last_read_id) VALUES(?,?,?)
+          ON CONFLICT(group_id, user_id) DO UPDATE SET last_read_id=MAX(last_read_id, excluded.last_read_id)
+        `).bind(groupId, me.id, maxRow.mx).run();
+        const members = await groupMembers(env, groupId);
+        await pushToUsers(env, members.filter((u) => u.id !== me.id).map((u) => u.id),
+          { type: "group_read", groupId, from: me.username });
+        return jsonResponse({ ok: true });
+      }
+    }
+
     if (route === "/api/messages" && request.method === "GET") {
       const peerName = (url.searchParams.get("user") || "").trim();
       const after = parseInt(url.searchParams.get("after") || "0", 10) || 0;
       const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get("limit") || "100", 10) || 100));
-      const peer = await env.DB.prepare(
-        "SELECT id, username FROM users WHERE username=? COLLATE NOCASE").bind(peerName).first();
+      const peer = await findUserByIdentifier(env, peerName);
       if (!peer) return jsonResponse({ error: "user_not_found" }, 404);
       const rows = await env.DB.prepare(`
         SELECT id, sender_id, recipient_id, body, created_at, read_at FROM messages
-        WHERE id > ? AND ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?))
+        WHERE group_id IS NULL AND id > ? AND ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?))
         ORDER BY id ASC LIMIT ?
       `).bind(after, me.id, peer.id, peer.id, me.id, limit).all();
       return jsonResponse({
@@ -295,18 +550,18 @@ export default {
       const text = String(body.body || "").trim();
       if (!to || !text) return jsonResponse({ error: "invalid_message" }, 400);
       if (text.length > MAX_MESSAGE_CHARS) return jsonResponse({ error: "message_too_long" }, 400);
-      const peer = await env.DB.prepare(
-        "SELECT id, username FROM users WHERE username=? COLLATE NOCASE").bind(to).first();
+      const peer = await findUserByIdentifier(env, to);
       if (!peer) return jsonResponse({ error: "user_not_found" }, 404);
       if (peer.id === me.id) return jsonResponse({ error: "cannot_message_self" }, 400);
       const now = Date.now();
       const info = await env.DB.prepare(
-        "INSERT INTO messages(sender_id, recipient_id, body, created_at) VALUES(?,?,?,?)"
+        "INSERT INTO messages(sender_id, recipient_id, group_id, body, created_at) VALUES(?,?,NULL,?,?)"
       ).bind(me.id, peer.id, text, now).run();
       const message = {
         id: info.meta.last_row_id,
         from: me.username,
         to: peer.username,
+        groupId: null,
         body: text,
         created_at: now,
         read: false,
@@ -320,16 +575,25 @@ export default {
       try { body = await request.json(); } catch (e) {}
       if (!body) return jsonResponse({ error: "invalid_json" }, 400);
       const from = String(body.from || "").trim();
-      const peer = await env.DB.prepare(
-        "SELECT id FROM users WHERE username=? COLLATE NOCASE").bind(from).first();
+      const peer = await findUserByIdentifier(env, from);
       if (!peer) return jsonResponse({ error: "user_not_found" }, 404);
       await env.DB.prepare(
-        "UPDATE messages SET read_at=? WHERE sender_id=? AND recipient_id=? AND read_at IS NULL"
+        "UPDATE messages SET read_at=? WHERE group_id IS NULL AND sender_id=? AND recipient_id=? AND read_at IS NULL"
       ).bind(Date.now(), peer.id, me.id).run();
       await pushToUser(env, peer.id, { type: "read", from: me.username });
       return jsonResponse({ ok: true });
     }
 
     return jsonResponse({ error: "not_found" }, 404);
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await handle(request, env);
+    } catch (e) {
+      return jsonResponse(
+        { error: "server_error", message: String((e && e.message) || e) }, 500);
+    }
   },
 };

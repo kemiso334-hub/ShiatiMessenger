@@ -1,7 +1,7 @@
 'use strict';
 /**
- * Shiati Messenger — خادم مراسلة بسيط (مرحلة 1-3)
- * Node.js + SQLite مدمج (node:sqlite) + WebSocket (`ws`) لدفع الرسائل فورياً.
+ * Shiati Messenger — خادم مراسلة (Node + SQLite مدمج + WebSocket)
+ * حسابات باسم مستخدم/بريد/هاتف، محادثات فردية ومجموعات، دفع فوري WS.
  * التشغيل: npm install && npm start   (المنفذ من PORT أو 8787)
  */
 const http = require('http');
@@ -17,12 +17,14 @@ const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_BODY = 64 * 1024;
 const MAX_MESSAGE_CHARS = 2000;
 
-// ---------- قاعدة البيانات ----------
+// ---------- قاعدة البيانات + ترحيلات ----------
 const db = new DatabaseSync(DB_PATH);
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  email TEXT UNIQUE,
+  phone TEXT UNIQUE,
   pass_hash TEXT NOT NULL,
   salt TEXT NOT NULL,
   created_at INTEGER NOT NULL
@@ -30,16 +32,47 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sender_id INTEGER NOT NULL REFERENCES users(id),
-  recipient_id INTEGER NOT NULL REFERENCES users(id),
+  recipient_id INTEGER REFERENCES users(id),
+  group_id INTEGER,
   body TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   read_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_group ON messages(group_id, id);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS groups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_members (
+  group_id INTEGER NOT NULL REFERENCES groups(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY(group_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS group_reads (
+  group_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  last_read_id INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(group_id, user_id)
 );`);
+
+// ترحيل قواعد قديمة: إضافة أعمدة ناقصة إن وُجدت جداول سابقة الإصدار
+function ensureColumn(table, column, ddl) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name);
+  if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+}
+ensureColumn('users', 'email', 'email TEXT UNIQUE');
+ensureColumn('users', 'phone', 'phone TEXT UNIQUE');
+ensureColumn('messages', 'group_id', 'group_id INTEGER');
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)'); } catch (e) {}
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)'); } catch (e) {}
 
 function settingGet(key) {
   const row = db.prepare('SELECT value FROM settings WHERE key=?').get(key);
@@ -91,17 +124,61 @@ function verifyToken(token) {
   }
 }
 
+// ---------- الهويات: اسم مستخدم / بريد / هاتف ----------
+const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function normalizePhone(raw) {
+  return String(raw || '').replace(/[\s-]/g, '').trim();
+}
+function classifyIdentifier(raw) {
+  const v = String(raw || '').trim();
+  if (v.includes('@')) return { type: 'email', value: v.toLowerCase() };
+  const phoneish = normalizePhone(v);
+  if (/^\+?[0-9]{7,15}$/.test(phoneish) && !/[a-zA-Z_]/.test(v)) return { type: 'phone', value: phoneish };
+  return { type: 'username', value: v };
+}
+function findUserByIdentifier(raw) {
+  const c = classifyIdentifier(raw);
+  let user = null;
+  if (c.type === 'email') {
+    user = db.prepare('SELECT * FROM users WHERE email=?').get(c.value);
+  } else if (c.type === 'phone') {
+    user = db.prepare('SELECT * FROM users WHERE phone=?').get(c.value);
+  }
+  if (!user) user = db.prepare('SELECT * FROM users WHERE username=? COLLATE NOCASE').get(String(raw).trim());
+  if (!user && c.type === 'username') user = db.prepare('SELECT * FROM users WHERE email=?').get(c.value.toLowerCase());
+  return user || null;
+}
+function sanitizeHandle(base) {
+  let h = String(base || 'user').toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/^_+|_+$/g, '');
+  if (h.length < 3) h = (h + '___').slice(0, 3);
+  return h.slice(0, 20);
+}
+function uniqueUsername(base) {
+  let candidate = sanitizeHandle(base);
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const taken = db.prepare('SELECT id FROM users WHERE username=? COLLATE NOCASE').get(candidate);
+    if (!taken) return candidate;
+    const suffix = String(Math.floor(1000 + Math.random() * 9000));
+    candidate = (sanitizeHandle(base).slice(0, 16) + suffix).slice(0, 20);
+  }
+  return candidate;
+}
+
 // ---------- اتصالات WebSocket حسب المستخدم ----------
-const wsByUser = new Map(); // userId -> Set<ws>
+const wsByUser = new Map();
 function pushToUser(userId, obj) {
   const set = wsByUser.get(userId);
   if (!set) return;
   const text = JSON.stringify(obj);
   for (const ws of set) {
     if (ws.readyState === WebSocket.OPEN) {
-      try { ws.send(text); } catch (e) { /* تجاهل */ }
+      try { ws.send(text); } catch (e) {}
     }
   }
+}
+function pushToUsers(userIds, obj) {
+  for (const id of userIds) pushToUser(id, obj);
 }
 
 // ---------- مساعدات HTTP ----------
@@ -119,12 +196,14 @@ function readJson(req, callback) {
     chunks.push(chunk);
   });
   req.on('end', () => {
+    const text = Buffer.concat(chunks).toString('utf8');
+    let parsed = null;
     try {
-      const text = Buffer.concat(chunks).toString('utf8');
-      callback(text ? JSON.parse(text) : {});
+      parsed = text ? JSON.parse(text) : {};
     } catch (e) {
-      callback(null);
+      parsed = null;
     }
+    callback(parsed);
   });
 }
 function authUser(req) {
@@ -133,11 +212,56 @@ function authUser(req) {
   if (!match) return null;
   const data = verifyToken(match[1]);
   if (!data) return null;
-  const user = db.prepare('SELECT id, username FROM users WHERE id=?').get(data.uid);
+  const user = db.prepare('SELECT id, username, email, phone FROM users WHERE id=?').get(data.uid);
   return user || null;
 }
+function publicUser(user) {
+  return { id: user.id, username: user.username, email: user.email || null, phone: user.phone || null };
+}
 
-const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
+// ---------- مجموعات: مساعدات ----------
+function getGroupOr404(res, groupId, me) {
+  const group = db.prepare('SELECT * FROM groups WHERE id=?').get(groupId);
+  if (!group) { sendJson(res, 404, { error: 'group_not_found' }); return null; }
+  const member = db.prepare('SELECT user_id FROM group_members WHERE group_id=? AND user_id=?').get(groupId, me.id);
+  if (!member) { sendJson(res, 403, { error: 'not_group_member' }); return null; }
+  return group;
+}
+function groupMembers(groupId) {
+  return db.prepare(`
+    SELECT u.id, u.username, u.email, u.phone FROM group_members gm
+    JOIN users u ON u.id = gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at ASC
+  `).all(groupId);
+}
+function groupReadMap(groupId) {
+  const rows = db.prepare('SELECT user_id, last_read_id FROM group_reads WHERE group_id=?').all(groupId);
+  const map = new Map(rows.map((r) => [r.user_id, r.last_read_id]));
+  return map;
+}
+function isGroupMessageRead(m, readMap, memberIds) {
+  // مقروءة عند المرسل إذا قرأها كل الأعضاء الآخرون
+  for (const uid of memberIds) {
+    if (uid === m.sender_id) continue;
+    if ((readMap.get(uid) || 0) < m.id) return false;
+  }
+  return true;
+}
+function groupMessageJson(m, group, me, readMap, memberIds) {
+  const sender = db.prepare('SELECT username FROM users WHERE id=?').get(m.sender_id);
+  let read;
+  if (m.sender_id === me.id) read = isGroupMessageRead(m, readMap, memberIds);
+  else read = (readMap.get(me.id) || 0) >= m.id;
+  return {
+    id: m.id,
+    from: sender ? sender.username : '',
+    to: null,
+    groupId: group.id,
+    groupName: group.name,
+    body: m.body,
+    created_at: m.created_at,
+    read,
+  };
+}
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -158,63 +282,100 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // تسجيل حساب جديد
+  // تسجيل حساب جديد: اسم مستخدم و/أو بريد و/أو هاتف + كلمة مرور
   if (route === '/api/register' && req.method === 'POST') {
     readJson(req, (body) => {
       if (!body) return sendJson(res, 400, { error: 'invalid_json' });
-      const username = String(body.username || '').trim();
       const password = String(body.password || '');
-      if (!USERNAME_RE.test(username)) return sendJson(res, 400, { error: 'invalid_username' });
+      let username = body.username ? String(body.username).trim() : '';
+      let email = body.email ? String(body.email).trim().toLowerCase() : null;
+      let phone = body.phone ? normalizePhone(body.phone) : null;
+      const identifier = body.identifier ? String(body.identifier).trim() : '';
+      if (identifier && !username && !email && !phone) {
+        const c = classifyIdentifier(identifier);
+        if (c.type === 'email') email = c.value;
+        else if (c.type === 'phone') phone = c.value;
+        else username = c.value;
+      }
+      // توافق خلفي: حقل username قد يحمل بريداً أو هاتفاً
+      if (username && !email && !phone) {
+        const c = classifyIdentifier(username);
+        if (c.type === 'email') { email = c.value; username = ''; }
+        else if (c.type === 'phone') { phone = c.value; username = ''; }
+      }
+      if (!username && !email && !phone) return sendJson(res, 400, { error: 'missing_identifier' });
+      if (username && !USERNAME_RE.test(username)) return sendJson(res, 400, { error: 'invalid_username' });
+      if (email && !EMAIL_RE.test(email)) return sendJson(res, 400, { error: 'invalid_email' });
+      if (phone && !/^\+?[0-9]{7,15}$/.test(phone)) return sendJson(res, 400, { error: 'invalid_phone' });
       if (password.length < 6) return sendJson(res, 400, { error: 'password_too_short' });
-      const existing = db.prepare('SELECT id FROM users WHERE username=? COLLATE NOCASE').get(username);
-      if (existing) return sendJson(res, 409, { error: 'username_taken' });
+      if (!username) {
+        username = uniqueUsername(email ? email.split('@')[0] : 'user' + phone.slice(-6));
+      }
+      if (db.prepare('SELECT id FROM users WHERE username=? COLLATE NOCASE').get(username)) {
+        return sendJson(res, 409, { error: 'username_taken' });
+      }
+      if (email && db.prepare('SELECT id FROM users WHERE email=?').get(email)) {
+        return sendJson(res, 409, { error: 'email_taken' });
+      }
+      if (phone && db.prepare('SELECT id FROM users WHERE phone=?').get(phone)) {
+        return sendJson(res, 409, { error: 'phone_taken' });
+      }
       const { salt, hash } = hashPassword(password);
-      const info = db.prepare('INSERT INTO users(username, pass_hash, salt, created_at) VALUES(?,?,?,?)')
-        .run(username, hash, salt, Date.now());
+      const info = db.prepare('INSERT INTO users(username, email, phone, pass_hash, salt, created_at) VALUES(?,?,?,?,?,?)')
+        .run(username, email, phone, hash, salt, Date.now());
       const userId = Number(info.lastInsertRowid);
-      sendJson(res, 201, { token: signToken(userId, username), username });
+      sendJson(res, 201, { token: signToken(userId, username), username, email, phone });
     });
     return;
   }
 
-  // تسجيل الدخول
+  // تسجيل الدخول: identifier قد يكون اسم مستخدم أو بريداً أو هاتفاً (أو حقل username قديماً)
   if (route === '/api/login' && req.method === 'POST') {
     readJson(req, (body) => {
       if (!body) return sendJson(res, 400, { error: 'invalid_json' });
-      const username = String(body.username || '').trim();
+      const identifier = String(body.identifier || body.username || '').trim();
       const password = String(body.password || '');
-      const user = db.prepare('SELECT id, username, pass_hash, salt FROM users WHERE username=? COLLATE NOCASE').get(username);
+      const user = findUserByIdentifier(identifier);
       if (!user || !verifyPassword(password, user.salt, user.pass_hash)) {
         return sendJson(res, 401, { error: 'invalid_credentials' });
       }
-      sendJson(res, 200, { token: signToken(user.id, user.username), username: user.username });
+      sendJson(res, 200, {
+        token: signToken(user.id, user.username),
+        username: user.username,
+        email: user.email || null,
+        phone: user.phone || null,
+      });
     });
     return;
   }
 
-  // كل المسارات التالية تتطلب مصادقة
   const me = authUser(req);
   if (!me) return sendJson(res, 401, { error: 'unauthorized' });
 
-  // البحث عن مستخدم
+  // البحث عن مستخدم بالاسم أو البريد أو الهاتف
   if (route === '/api/users' && req.method === 'GET') {
     const q = (url.searchParams.get('q') || '').trim();
     const like = '%' + q.replace(/[%_]/g, '\\$&') + '%';
-    const rows = db.prepare(
-      "SELECT username, created_at FROM users WHERE username LIKE ? ESCAPE '\\' AND id != ? ORDER BY username LIMIT 20"
-    ).all(like, me.id);
-    return sendJson(res, 200, { users: rows.map((r) => ({ username: r.username, created_at: r.created_at })) });
+    const phoneLike = '%' + normalizePhone(q) + '%';
+    const rows = db.prepare(`
+      SELECT username, email, phone, created_at FROM users
+      WHERE (username LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR phone LIKE ? ESCAPE '\\') AND id != ?
+      ORDER BY username LIMIT 20
+    `).all(like, like.toLowerCase(), phoneLike, me.id);
+    return sendJson(res, 200, {
+      users: rows.map((r) => ({ username: r.username, email: r.email || null, phone: r.phone || null, created_at: r.created_at })),
+    });
   }
 
-  // قائمة المحادثات (آخر رسالة + غير مقروء لكل نظير)
+  // قائمة محادثات فردية
   if (route === '/api/conversations' && req.method === 'GET') {
     const peers = db.prepare(`
       SELECT u.id AS peer_id, u.username AS peer_name,
-             (SELECT body FROM messages m WHERE (m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id) ORDER BY m.id DESC LIMIT 1) AS last_body,
-             (SELECT created_at FROM messages m WHERE (m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id) ORDER BY m.id DESC LIMIT 1) AS last_at,
-             (SELECT COUNT(*) FROM messages m WHERE m.sender_id=u.id AND m.recipient_id=? AND m.read_at IS NULL) AS unread
+             (SELECT body FROM messages m WHERE m.group_id IS NULL AND ((m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id)) ORDER BY m.id DESC LIMIT 1) AS last_body,
+             (SELECT created_at FROM messages m WHERE m.group_id IS NULL AND ((m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id)) ORDER BY m.id DESC LIMIT 1) AS last_at,
+             (SELECT COUNT(*) FROM messages m WHERE m.group_id IS NULL AND m.sender_id=u.id AND m.recipient_id=? AND m.read_at IS NULL) AS unread
       FROM users u
-      WHERE EXISTS (SELECT 1 FROM messages m WHERE (m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id))
+      WHERE EXISTS (SELECT 1 FROM messages m WHERE m.group_id IS NULL AND ((m.sender_id=u.id AND m.recipient_id=?) OR (m.sender_id=? AND m.recipient_id=u.id)))
       ORDER BY last_at DESC
     `).all(me.id, me.id, me.id, me.id, me.id, me.id, me.id);
     return sendJson(res, 200, {
@@ -227,16 +388,154 @@ const server = http.createServer((req, res) => {
     });
   }
 
-  // رسائل محادثة مع مستخدم محدد (بعد معرّف اختياري للمزامنة)
+  // ---------- المجموعات ----------
+  const groupMatch = /^\/api\/groups(?:\/(\d+))?(?:\/(members|messages|read))?$/.exec(route);
+
+  if (route === '/api/groups' && req.method === 'POST') {
+    readJson(req, (body) => {
+      if (!body) return sendJson(res, 400, { error: 'invalid_json' });
+      const name = String(body.name || '').trim();
+      if (!name || name.length > 50) return sendJson(res, 400, { error: 'invalid_group_name' });
+      const rawMembers = Array.isArray(body.members) ? body.members : [];
+      const memberIds = [];
+      const seen = new Set([me.id]);
+      for (const raw of rawMembers) {
+        const u = findUserByIdentifier(String(raw || '').trim());
+        if (!u) return sendJson(res, 404, { error: 'user_not_found' });
+        if (!seen.has(u.id)) { seen.add(u.id); memberIds.push(u.id); }
+      }
+      const now = Date.now();
+      let gid;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const info = db.prepare('INSERT INTO groups(name, created_by, created_at) VALUES(?,?,?)').run(name, me.id, now);
+        gid = Number(info.lastInsertRowid);
+        const ins = db.prepare('INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at) VALUES(?,?,?)');
+        ins.run(gid, me.id, now);
+        for (const uid of memberIds) ins.run(gid, uid, now);
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch (ignored) {}
+        throw e;
+      }
+      sendJson(res, 201, { id: gid, name, members: groupMembers(gid).map((u) => u.username) });
+    });
+    return;
+  }
+
+  if (route === '/api/groups' && req.method === 'GET') {
+    const rows = db.prepare(`
+      SELECT g.id, g.name,
+             (SELECT body FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_body,
+             (SELECT created_at FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) AS last_at,
+             (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) AS member_count,
+             (SELECT COUNT(*) FROM messages m WHERE m.group_id=g.id AND m.sender_id != ?
+               AND m.id > COALESCE((SELECT last_read_id FROM group_reads gr WHERE gr.group_id=g.id AND gr.user_id=?), 0)) AS unread
+      FROM groups g JOIN group_members gm ON gm.group_id=g.id AND gm.user_id=?
+      ORDER BY last_at DESC, g.id DESC
+    `).all(me.id, me.id, me.id);
+    return sendJson(res, 200, {
+      groups: rows.map((g) => ({
+        id: g.id, name: g.name, last_body: g.last_body, last_at: g.last_at,
+        unread: g.unread, member_count: g.member_count,
+      })),
+    });
+  }
+
+  if (groupMatch && groupMatch[1]) {
+    const groupId = parseInt(groupMatch[1], 10);
+    const sub = groupMatch[2] || '';
+
+    if (sub === '' && req.method === 'GET') {
+      const group = getGroupOr404(res, groupId, me);
+      if (!group) return;
+      return sendJson(res, 200, {
+        id: group.id, name: group.name,
+        members: groupMembers(groupId).map((u) => u.username),
+      });
+    }
+
+    if (sub === 'members' && req.method === 'GET') {
+      const group = getGroupOr404(res, groupId, me);
+      if (!group) return;
+      return sendJson(res, 200, { members: groupMembers(groupId).map(publicUser) });
+    }
+
+    if (sub === 'members' && req.method === 'POST') {
+      readJson(req, (body) => {
+        if (!body) return sendJson(res, 400, { error: 'invalid_json' });
+        const group = getGroupOr404(res, groupId, me);
+        if (!group) return;
+        const target = findUserByIdentifier(String(body.username || body.identifier || '').trim());
+        if (!target) return sendJson(res, 404, { error: 'user_not_found' });
+        db.prepare('INSERT OR IGNORE INTO group_members(group_id, user_id, joined_at) VALUES(?,?,?)')
+          .run(groupId, target.id, Date.now());
+        sendJson(res, 200, { members: groupMembers(groupId).map((u) => u.username) });
+      });
+      return;
+    }
+
+    if (sub === 'messages' && req.method === 'GET') {
+      const group = getGroupOr404(res, groupId, me);
+      if (!group) return;
+      const after = parseInt(url.searchParams.get('after') || '0', 10) || 0;
+      const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10) || 100));
+      const rows = db.prepare('SELECT * FROM messages WHERE group_id=? AND id>? ORDER BY id ASC LIMIT ?')
+        .all(groupId, after, limit);
+      const readMap = groupReadMap(groupId);
+      const memberIds = groupMembers(groupId).map((u) => u.id);
+      return sendJson(res, 200, {
+        messages: rows.map((m) => groupMessageJson(m, group, me, readMap, memberIds)),
+      });
+    }
+
+    if (sub === 'messages' && req.method === 'POST') {
+      readJson(req, (body) => {
+        if (!body) return sendJson(res, 400, { error: 'invalid_json' });
+        const group = getGroupOr404(res, groupId, me);
+        if (!group) return;
+        const text = String(body.body || '').trim();
+        if (!text) return sendJson(res, 400, { error: 'invalid_message' });
+        if (text.length > MAX_MESSAGE_CHARS) return sendJson(res, 400, { error: 'message_too_long' });
+        const now = Date.now();
+        const info = db.prepare('INSERT INTO messages(sender_id, recipient_id, group_id, body, created_at) VALUES(?,NULL,?,?,?)')
+          .run(me.id, groupId, text, now);
+        const row = db.prepare('SELECT * FROM messages WHERE id=?').get(Number(info.lastInsertRowid));
+        const members = groupMembers(groupId);
+        const message = groupMessageJson(row, group, me, groupReadMap(groupId), members.map((u) => u.id));
+        pushToUsers(members.filter((u) => u.id !== me.id).map((u) => u.id), { type: 'message', message });
+        sendJson(res, 201, message);
+      });
+      return;
+    }
+
+    if (sub === 'read' && req.method === 'POST') {
+      readJson(req, () => {
+        const group = getGroupOr404(res, groupId, me);
+        if (!group) return;
+        const maxRow = db.prepare('SELECT COALESCE(MAX(id),0) AS mx FROM messages WHERE group_id=?').get(groupId);
+        db.prepare(`
+          INSERT INTO group_reads(group_id, user_id, last_read_id) VALUES(?,?,?)
+          ON CONFLICT(group_id, user_id) DO UPDATE SET last_read_id=MAX(last_read_id, excluded.last_read_id)
+        `).run(groupId, me.id, maxRow.mx);
+        const others = groupMembers(groupId).filter((u) => u.id !== me.id).map((u) => u.id);
+        pushToUsers(others, { type: 'group_read', groupId, from: me.username });
+        sendJson(res, 200, { ok: true });
+      });
+      return;
+    }
+  }
+
+  // رسائل محادثة فردية
   if (route === '/api/messages' && req.method === 'GET') {
     const peerName = (url.searchParams.get('user') || '').trim();
     const after = parseInt(url.searchParams.get('after') || '0', 10) || 0;
     const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10) || 100));
-    const peer = db.prepare('SELECT id, username FROM users WHERE username=? COLLATE NOCASE').get(peerName);
+    const peer = findUserByIdentifier(peerName);
     if (!peer) return sendJson(res, 404, { error: 'user_not_found' });
     const rows = db.prepare(`
       SELECT id, sender_id, recipient_id, body, created_at, read_at FROM messages
-      WHERE id > ? AND ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?))
+      WHERE group_id IS NULL AND id > ? AND ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?))
       ORDER BY id ASC LIMIT ?
     `).all(after, me.id, peer.id, peer.id, me.id, limit);
     return sendJson(res, 200, {
@@ -251,7 +550,6 @@ const server = http.createServer((req, res) => {
     });
   }
 
-  // إرسال رسالة
   if (route === '/api/messages' && req.method === 'POST') {
     readJson(req, (body) => {
       if (!body) return sendJson(res, 400, { error: 'invalid_json' });
@@ -259,16 +557,17 @@ const server = http.createServer((req, res) => {
       const text = String(body.body || '').trim();
       if (!to || !text) return sendJson(res, 400, { error: 'invalid_message' });
       if (text.length > MAX_MESSAGE_CHARS) return sendJson(res, 400, { error: 'message_too_long' });
-      const peer = db.prepare('SELECT id, username FROM users WHERE username=? COLLATE NOCASE').get(to);
+      const peer = findUserByIdentifier(to);
       if (!peer) return sendJson(res, 404, { error: 'user_not_found' });
       if (peer.id === me.id) return sendJson(res, 400, { error: 'cannot_message_self' });
       const now = Date.now();
-      const info = db.prepare('INSERT INTO messages(sender_id, recipient_id, body, created_at) VALUES(?,?,?,?)')
+      const info = db.prepare('INSERT INTO messages(sender_id, recipient_id, group_id, body, created_at) VALUES(?,?,NULL,?,?)')
         .run(me.id, peer.id, text, now);
       const message = {
         id: Number(info.lastInsertRowid),
         from: me.username,
         to: peer.username,
+        groupId: null,
         body: text,
         created_at: now,
         read: false,
@@ -279,14 +578,13 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // وضع رسائل الطرف الآخر مقروءة
   if (route === '/api/messages/read' && req.method === 'POST') {
     readJson(req, (body) => {
       if (!body) return sendJson(res, 400, { error: 'invalid_json' });
       const from = String(body.from || '').trim();
-      const peer = db.prepare('SELECT id FROM users WHERE username=? COLLATE NOCASE').get(from);
+      const peer = findUserByIdentifier(from);
       if (!peer) return sendJson(res, 404, { error: 'user_not_found' });
-      db.prepare('UPDATE messages SET read_at=? WHERE sender_id=? AND recipient_id=? AND read_at IS NULL')
+      db.prepare('UPDATE messages SET read_at=? WHERE group_id IS NULL AND sender_id=? AND recipient_id=? AND read_at IS NULL')
         .run(Date.now(), peer.id, me.id);
       pushToUser(peer.id, { type: 'read', from: me.username });
       sendJson(res, 200, { ok: true });
@@ -313,7 +611,7 @@ wss.on('connection', (ws, req) => {
     try {
       const obj = JSON.parse(data.toString());
       if (obj && obj.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
-    } catch (e) { /* تجاهل */ }
+    } catch (e) {}
   });
   ws.on('close', () => {
     const set = wsByUser.get(user.id);
