@@ -259,6 +259,11 @@ function requireOwner(res, me) {
   if (!isOwnerUser(me)) { sendJson(res, 403, { error: 'forbidden_admin' }); return false; }
   return true;
 }
+// مفتاح إيقاف التطبيق عن الجميع (من لوحة المالك) — المالك مستثنى دائماً
+function appEnabled() {
+  const v = settingGet('app_enabled');
+  return v === null ? true : v === '1';
+}
 
 // ---------- مجموعات: مساعدات ----------
 function getGroupOr404(res, groupId, me) {
@@ -331,6 +336,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // حالة التطبيق العامة (بلا دخول): هل التطبيق موقوف من المالك؟
+  if (route === '/api/app-status' && req.method === 'GET') {
+    sendJson(res, 200, { enabled: appEnabled() });
+    return;
+  }
+
   // تسجيل حساب جديد: اسم مستخدم و/أو بريد و/أو هاتف + كلمة مرور
   if (route === '/api/register' && req.method === 'POST') {
     readJson(req, (body) => {
@@ -355,6 +366,7 @@ const server = http.createServer((req, res) => {
       if (!username && !email && !phone) return sendJson(res, 400, { error: 'missing_identifier' });
       // التسجيل باسم مستخدم فقط ممنوع: البريد الإلكتروني أو رقم الهاتف إلزامي واحد منهما على الأقل
       if (!email && !phone) return sendJson(res, 400, { error: 'email_or_phone_required' });
+      if (!appEnabled() && !matchesOwnerIdentifier({ username, email, phone })) return sendJson(res, 403, { error: 'app_disabled' });
       if (username && !USERNAME_RE.test(username)) return sendJson(res, 400, { error: 'invalid_username' });
       if (email && !EMAIL_RE.test(email)) return sendJson(res, 400, { error: 'invalid_email' });
       if (phone && !/^\+?[0-9]{7,15}$/.test(phone)) return sendJson(res, 400, { error: 'invalid_phone' });
@@ -398,6 +410,7 @@ const server = http.createServer((req, res) => {
       }
       if (user.status === 'banned') return sendJson(res, 403, { error: 'banned' });
       ensureOwnerRole(user);
+      if (!appEnabled() && !isOwnerUser(user)) return sendJson(res, 403, { error: 'app_disabled' });
       sendJson(res, 200, {
         token: signToken(user.id, user.username),
         username: user.username,
@@ -413,6 +426,8 @@ const server = http.createServer((req, res) => {
   const me = authUser(req);
   if (!me) return sendJson(res, 401, { error: 'unauthorized' });
   if (me.status === 'banned') return sendJson(res, 403, { error: 'banned' });
+  ensureOwnerRole(me);
+  if (!appEnabled() && !isOwnerUser(me)) return sendJson(res, 403, { error: 'app_disabled' });
 
   // تغيير كلمة المرور (يتطلب كلمة المرور الحالية)
   if (route === '/api/change-password' && req.method === 'POST') {
@@ -442,6 +457,27 @@ const server = http.createServer((req, res) => {
     return sendJson(res, 200, {
       users: rows.map((u) => ({ ...publicUser(u), groups_count: u.groups_count, messages_count: u.messages_count })),
     });
+  }
+
+  // إيقاف/تشغيل التطبيق عن كل المستخدمين (المالك يبقى داخلاً)
+  if (route === '/api/admin/app' && req.method === 'POST') {
+    readJson(req, (body) => {
+      if (!body) return sendJson(res, 400, { error: 'invalid_json' });
+      if (!requireOwner(res, me)) return;
+      const enabled = !(body.enabled === false || body.enabled === 0 || body.enabled === '0');
+      settingSet('app_enabled', enabled ? '1' : '0');
+      if (!enabled) {
+        for (const [uid, set] of Array.from(wsByUser.entries())) {
+          const u = db.prepare('SELECT * FROM users WHERE id=?').get(uid);
+          if (u && !isOwnerUser(u)) {
+            for (const ws of set) { try { ws.close(4403, 'app_disabled'); } catch (e) {} }
+            wsByUser.delete(uid);
+          }
+        }
+      }
+      sendJson(res, 200, { ok: true, enabled });
+    });
+    return;
   }
 
   const adminUserMatch = /^\/api\/admin\/users\/(\d+)\/(ban|unban)$/.exec(route);
@@ -858,9 +894,11 @@ wss.on('connection', (ws, req) => {
   const url = new URL(req.url, 'http://localhost');
   const auth = verifyToken(url.searchParams.get('token') || '');
   if (!auth) { ws.close(4401, 'unauthorized'); return; }
-  const user = db.prepare('SELECT id, username, status FROM users WHERE id=?').get(auth.uid);
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(auth.uid);
   if (!user) { ws.close(4401, 'unauthorized'); return; }
   if (user.status === 'banned') { ws.close(4403, 'banned'); return; }
+  ensureOwnerRole(user);
+  if (!appEnabled() && !isOwnerUser(user)) { ws.close(4403, 'app_disabled'); return; }
 
   if (!wsByUser.has(user.id)) wsByUser.set(user.id, new Set());
   wsByUser.get(user.id).add(ws);

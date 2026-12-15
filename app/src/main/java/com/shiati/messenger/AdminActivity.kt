@@ -22,6 +22,8 @@ class AdminActivity : AppCompatActivity() {
 
     private lateinit var listContainer: LinearLayout
     private lateinit var statusText: TextView
+    private lateinit var appToggleBtn: Button
+    private var appCurrentlyEnabled = true
     private var myUsername: String = ""
     private var showingGroups = false
 
@@ -45,6 +47,7 @@ class AdminActivity : AppCompatActivity() {
         }
         myUsername = SessionStore.username(this) ?: ""
         buildUi()
+        loadAppState()
         loadUsers()
     }
 
@@ -80,6 +83,22 @@ class AdminActivity : AppCompatActivity() {
             loadGroups()
         })
         root.addView(tabs)
+
+        appToggleBtn = Button(this).apply {
+            text = "حالة التطبيق: جارٍ الفحص..."
+            textSize = 16f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#C62828"), 0, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(dp(4), dp(10), dp(4), 0)
+            layoutParams = lp
+            setOnClickListener { onAppToggleTap() }
+        }
+        root.addView(appToggleBtn)
 
         statusText = TextView(this).apply {
             text = "جارٍ التحميل..."
@@ -118,6 +137,49 @@ class AdminActivity : AppCompatActivity() {
 
     private fun fmtDate(ms: Long): String =
         if (ms <= 0L) "—" else SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(Date(ms))
+
+    private fun loadAppState() {
+        ApiClient.appStatus(this,
+            onOk = { enabled -> runOnUiThread { setAppToggleLabel(enabled) } },
+            onErr = { msg -> runOnUiThread { appToggleBtn.text = "تعذر فحص حالة التطبيق" } })
+    }
+
+    private fun setAppToggleLabel(enabled: Boolean) {
+        appCurrentlyEnabled = enabled
+        appToggleBtn.text = if (enabled) {
+            "⏸ إيقاف التطبيق عن كل المستخدمين"
+        } else {
+            "▶ تشغيل التطبيق لكل المستخدمين"
+        }
+        appToggleBtn.background = roundedBg(
+            Color.parseColor(if (enabled) "#C62828" else "#0B6B44"), 0, 14
+        )
+    }
+
+    private fun onAppToggleTap() {
+        val target = !appCurrentlyEnabled
+        val title = if (target) "تشغيل التطبيق؟" else "إيقاف التطبيق؟"
+        val message = if (target) {
+            "سيعود كل المستخدمين قادرين على استخدام التطبيق فوراً."
+        } else {
+            "سيُمنع كل المستخدمين من استخدام التطبيق فوراً (الدخول والمحادثات)، وتبقى أنت كمالك داخلاً وتتحكم من هنا. يمكنك إعادة تشغيله متى أردت."
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(if (target) "تشغيل التطبيق" else "إيقاف التطبيق") { _, _ ->
+                ApiClient.adminSetAppEnabled(this, target,
+                    onOk = {
+                        runOnUiThread {
+                            setAppToggleLabel(target)
+                            Toast.makeText(this, if (target) "شُغّل التطبيق لكل المستخدمين" else "أُوقف التطبيق عن كل المستخدمين", Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    onErr = { msg -> runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() } })
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
 
     private fun loadUsers() {
         statusText.text = "جارٍ تحميل الحسابات..."

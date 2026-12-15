@@ -30,6 +30,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var store: MessengerStore
     private lateinit var listContainer: LinearLayout
     private lateinit var statusText: TextView
+    private lateinit var disabledBanner: Button
+    private var actionsView: View? = null
+    private var accountRowView: View? = null
+    private var listScrollView: View? = null
     private lateinit var myUsername: String
     private var updateCheckedOnce = false
 
@@ -100,6 +104,7 @@ class MainActivity : AppCompatActivity() {
         syncConversations()
         syncGroups()
         autoUpdateCheck()
+        checkAppEnabled()
     }
 
     override fun onPause() {
@@ -150,7 +155,26 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
+        disabledBanner = Button(this).apply {
+            text = "⏸ التطبيق متوقف حالياً من إدارة التطبيق\nاضغط هنا لإعادة الفحص"
+            textSize = 17f
+            isAllCaps = false
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#C62828"), 0, 14)
+            setPadding(dp(16), dp(18), dp(16), dp(18))
+            visibility = View.GONE
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, dp(12))
+            layoutParams = lp
+            setOnClickListener { checkAppEnabled() }
+        }
+        root.addView(disabledBanner)
+
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        actionsView = actions
         val searchBtn = actionButton("بحث عن مستخدم") { showSearchDialog() }
         actions.addView(searchBtn)
         val groupBtn = actionButton("مجموعة جديدة") { showCreateGroupDialog() }
@@ -180,9 +204,11 @@ class MainActivity : AppCompatActivity() {
         }
         accountRow.addView(actionButton("تغيير كلمة المرور") { showChangePasswordDialog() })
         accountRow.addView(actionButton("التحقق من التحديث") { manualUpdateCheck() })
+        accountRowView = accountRow
         root.addView(accountRow)
 
         val scroll = ScrollView(this)
+        listScrollView = scroll
         listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(listContainer)
         val lp = LinearLayout.LayoutParams(
@@ -502,6 +528,24 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("إلغاء", null)
             .show()
+    }
+
+    /** إن أوقف المالك التطبيق: شاشة توقف للمستخدمين (المالك مستثنى فيعرض طبيعي). */
+    private fun checkAppEnabled() {
+        if (SessionStore.isOwner(this)) { applyAppEnabled(true); return }
+        ApiClient.appStatus(this,
+            onOk = { enabled -> runOnUiThread { applyAppEnabled(enabled) } },
+            onErr = {})
+    }
+
+    private fun applyAppEnabled(enabled: Boolean) {
+        val off = !enabled && !SessionStore.isOwner(this)
+        if (!::disabledBanner.isInitialized) return
+        disabledBanner.visibility = if (off) View.VISIBLE else View.GONE
+        actionsView?.visibility = if (off) View.GONE else View.VISIBLE
+        accountRowView?.visibility = if (off) View.GONE else View.VISIBLE
+        listScrollView?.visibility = if (off) View.GONE else View.VISIBLE
+        if (!off) renderConversations()
     }
 
     private fun showConversationActions(conv: Conversation) {

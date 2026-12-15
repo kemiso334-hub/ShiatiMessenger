@@ -437,6 +437,7 @@ object ApiClient {
                             "phone_taken" -> "هذا الرقم مسجل مسبقاً"
                             "wrong_current_password" -> "كلمة المرور الحالية خاطئة"
                             "password_too_short" -> "كلمة المرور قصيرة (6 أحرف على الأقل)"
+                            "app_disabled" -> "التطبيق متوقف حالياً من إدارة التطبيق"
                             "banned" -> "هذا الحساب محظور من المالك"
                             "email_or_phone_required" -> "التسجيل يتطلب بريداً إلكترونياً أو رقم هاتف"
                             "forbidden_admin" -> "لوحة المالك للمالك فقط"
@@ -529,6 +530,21 @@ object ApiClient {
                            onOk: (List<ChatMessage>) -> Unit, onErr: (String) -> Unit) {
         get(context, "/api/admin/groups/$groupId/messages?after=0&limit=200",
             onOk = { json -> onOk(parseMessages(json)) },
+            onErr = onErr)
+    }
+
+    /** حالة التطبيق العامة من السيرفر (بلا دخول): false = موقوف من المالك عن الجميع. */
+    fun appStatus(context: Context, onOk: (Boolean) -> Unit, onErr: (String) -> Unit) {
+        get(context, "/api/app-status",
+            onOk = { json -> onOk(json.optBoolean("enabled", true)) },
+            onErr = onErr)
+    }
+
+    fun adminSetAppEnabled(context: Context, enabled: Boolean,
+                           onOk: () -> Unit, onErr: (String) -> Unit) {
+        val payload = JSONObject().put("enabled", enabled).toString()
+        request("POST", SessionStore.baseUrl(context), "/api/admin/app", payload, SessionStore.token(context),
+            onOk = { onOk() },
             onErr = onErr)
     }
 

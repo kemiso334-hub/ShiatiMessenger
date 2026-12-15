@@ -151,6 +151,16 @@ async function isOwnerUser(env, u) {
   await ensureOwnerRole(env, u);
   return u.role === "owner" || matchesOwnerIdentifier(env, u);
 }
+// مفتاح إيقاف التطبيق عن الجميع (من لوحة المالك) — المالك مستثنى دائماً
+async function appEnabled(env) {
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key='app_enabled'").first();
+  return !row || row.value === "1";
+}
+async function setAppEnabled(env, enabled) {
+  await env.DB.prepare(
+    "INSERT INTO settings(key,value) VALUES('app_enabled',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+  ).bind(enabled ? "1" : "0").run();
+}
 
 let schemaPromise = null;
 function ensureSchema(env) {
@@ -341,12 +351,19 @@ async function handle(request, env) {
       return jsonResponse({ ok: true });
     }
 
+    // حالة التطبيق العامة (بلا دخول): هل التطبيق موقوف من المالك؟
+    if (route === "/api/app-status" && request.method === "GET") {
+      return jsonResponse({ enabled: await appEnabled(env) });
+    }
+
     if (route === "/ws") {
       const data = await verifyToken(env, url.searchParams.get("token") || "");
       if (!data) return new Response("unauthorized", { status: 401 });
       const user = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(data.uid).first();
       if (!user) return new Response("unauthorized", { status: 401 });
       if (user.status === "banned") return new Response("banned", { status: 403 });
+      await ensureOwnerRole(env, user);
+      if (!(await appEnabled(env)) && !(await isOwnerUser(env, user))) return new Response("app_disabled", { status: 403 });
       const id = env.HUB.idFromName("user:" + user.id);
       const stub = env.HUB.get(id);
       return stub.fetch(request);
@@ -375,6 +392,7 @@ async function handle(request, env) {
       if (!username && !email && !phone) return jsonResponse({ error: "missing_identifier" }, 400);
       // التسجيل باسم مستخدم فقط ممنوع: البريد الإلكتروني أو رقم الهاتف إلزامي واحد منهما على الأقل
       if (!email && !phone) return jsonResponse({ error: "email_or_phone_required" }, 400);
+      if (!(await appEnabled(env)) && !matchesOwnerIdentifier(env, { username, email, phone })) return jsonResponse({ error: "app_disabled" }, 403);
       if (username && !USERNAME_RE.test(username)) return jsonResponse({ error: "invalid_username" }, 400);
       if (email && !EMAIL_RE.test(email)) return jsonResponse({ error: "invalid_email" }, 400);
       if (phone && !/^\+?[0-9]{7,15}$/.test(phone)) return jsonResponse({ error: "invalid_phone" }, 400);
@@ -420,6 +438,7 @@ async function handle(request, env) {
       }
       if (user.status === "banned") return jsonResponse({ error: "banned" }, 403);
       await ensureOwnerRole(env, user);
+      if (!(await appEnabled(env)) && !(await isOwnerUser(env, user))) return jsonResponse({ error: "app_disabled" }, 403);
       return jsonResponse({
         token: await signToken(env, user.id, user.username),
         username: user.username,
@@ -433,6 +452,8 @@ async function handle(request, env) {
     const me = await authUser(request, env);
     if (!me) return jsonResponse({ error: "unauthorized" }, 401);
     if (me.status === "banned") return jsonResponse({ error: "banned" }, 403);
+    await ensureOwnerRole(env, me);
+    if (!(await appEnabled(env)) && !(await isOwnerUser(env, me))) return jsonResponse({ error: "app_disabled" }, 403);
 
     // تغيير كلمة المرور (يتطلب كلمة المرور الحالية)
     if (route === "/api/change-password" && request.method === "POST") {
@@ -451,6 +472,17 @@ async function handle(request, env) {
     }
 
     // ---------- لوحة المالك (Owner) ----------
+    // إيقاف/تشغيل التطبيق عن كل المستخدمين (المالك يبقى داخلاً)
+    if (route === "/api/admin/app" && request.method === "POST") {
+      let body = null;
+      try { body = await request.json(); } catch (e) {}
+      if (!body) return jsonResponse({ error: "invalid_json" }, 400);
+      if (!(await isOwnerUser(env, me))) return jsonResponse({ error: "forbidden_admin" }, 403);
+      const enabled = !(body.enabled === false || body.enabled === 0 || body.enabled === "0");
+      await setAppEnabled(env, enabled);
+      return jsonResponse({ ok: true, enabled });
+    }
+
     if (route === "/api/admin/users" && request.method === "GET") {
       if (!(await isOwnerUser(env, me))) return jsonResponse({ error: "forbidden_admin" }, 403);
       const rows = await env.DB.prepare(`
