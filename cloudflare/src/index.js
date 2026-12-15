@@ -498,15 +498,15 @@ async function handle(request, env) {
       return jsonResponse({ messages });
     }
 
+    // البحث: مطابقة كاملة لاسم المستخدم فقط (لا بحث جزئي ولا بالبريد/الهاتف)
     if (route === "/api/users" && request.method === "GET") {
       const q = (url.searchParams.get("q") || "").trim();
-      const like = "%" + q.replace(/[%_]/g, "\\$&") + "%";
-      const phoneLike = "%" + normalizePhone(q) + "%";
+      if (!q) return jsonResponse({ users: [] });
       const rows = await env.DB.prepare(`
         SELECT username, email, phone, created_at FROM users
-        WHERE (username LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR phone LIKE ? ESCAPE '\\') AND id != ?
-        ORDER BY username LIMIT 20
-      `).bind(like, like.toLowerCase(), phoneLike, me.id).all();
+        WHERE username = ? COLLATE NOCASE AND id != ? AND COALESCE(status,'active') != 'banned'
+        LIMIT 1
+      `).bind(q, me.id).all();
       return jsonResponse({
         users: (rows.results || []).map((r) => ({
           username: r.username, email: r.email || null, phone: r.phone || null, created_at: r.created_at,

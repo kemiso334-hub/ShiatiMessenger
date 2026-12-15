@@ -430,12 +430,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSearchDialog() {
         val input = EditText(this).apply {
-            hint = "اسم المستخدم..."
+            hint = "اسم المستخدم كاملاً (دون أي خطأ)..."
             textSize = 17f
             setSingleLine(true)
         }
         AlertDialog.Builder(this)
-            .setTitle("بحث عن مستخدم")
+            .setTitle("بحث عن مستخدم — الاسم الكامل فقط")
             .setView(input)
             .setPositiveButton("بحث") { _, _ ->
                 val q = input.text.toString().trim()
@@ -455,7 +455,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSearchResults(query: String, users: List<String>) {
         if (users.isEmpty()) {
-            Toast.makeText(this, "لا مستخدمين بهذا الاسم", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "لا يوجد مستخدم بهذا الاسم الكامل", Toast.LENGTH_SHORT).show()
             return
         }
         AlertDialog.Builder(this)

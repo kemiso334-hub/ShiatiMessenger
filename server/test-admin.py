@@ -94,6 +94,9 @@ def main():
     s, r = call("GET", "/api/conversations", token=t_bad)
     check(s == 403 and r.get("error") == "banned", f"banned token blocked -> {s} {r}")
 
+    s, r = call("GET", f"/api/users?q={bad_name}", token=t_carol)
+    check(s == 200 and r.get("users") == [], f"banned user excluded from search -> {r}")
+
     # unban restores access
     s, r = call("POST", f"/api/admin/users/{bad_id}/unban", {}, token=t_owner)
     check(s == 200 and r["user"]["status"] == "active", f"owner unbans badger -> {s} {r}")
@@ -103,6 +106,19 @@ def main():
     # owner login response carries role
     s, r = call("POST", "/api/login", {"identifier": "owner@example.com", "password": "ownerpass"})
     check(s == 200 and r.get("role") == "owner", f"owner login role -> {r.get('role')}")
+
+    # search: exact full username only (no partial, no email, case-insensitive)
+    s, r = call("GET", "/api/users?q=own", token=t_carol)
+    check(s == 200 and r.get("users") == [], f"partial search finds nothing -> {r}")
+    s, r = call("GET", f"/api/users?q={owner_name.upper()}", token=t_carol)
+    check(s == 200 and [u["username"] for u in r["users"]] == [owner_name],
+          f"exact username search (any case) -> {r}")
+    s, r = call("GET", "/api/users?q=owner@example.com", token=t_carol)
+    check(s == 200 and r.get("users") == [], f"email search finds nothing -> {r}")
+    s, r = call("GET", "/api/users?q=", token=t_carol)
+    check(s == 200 and r.get("users") == [], f"empty search finds nothing -> {r}")
+    s, r = call("GET", f"/api/users?q={bad_name}", token=t_carol)
+    check(s == 200 and [u["username"] for u in r["users"]] == [bad_name], f"exact badger search -> {r}")
 
     # change password: wrong current rejected, correct changes, old stops working
     s, r = call("POST", "/api/change-password", {"current_password": "wrongpass", "new_password": "carolnew1"}, token=t_carol)

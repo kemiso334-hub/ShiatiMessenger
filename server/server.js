@@ -480,15 +480,15 @@ const server = http.createServer((req, res) => {
   }
 
   // البحث عن مستخدم بالاسم أو البريد أو الهاتف
+  // البحث: مطابقة كاملة لاسم المستخدم فقط (لا بحث جزئي ولا بالبريد/الهاتف)
   if (route === '/api/users' && req.method === 'GET') {
     const q = (url.searchParams.get('q') || '').trim();
-    const like = '%' + q.replace(/[%_]/g, '\\$&') + '%';
-    const phoneLike = '%' + normalizePhone(q) + '%';
+    if (!q) return sendJson(res, 200, { users: [] });
     const rows = db.prepare(`
       SELECT username, email, phone, created_at FROM users
-      WHERE (username LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR phone LIKE ? ESCAPE '\\') AND id != ?
-      ORDER BY username LIMIT 20
-    `).all(like, like.toLowerCase(), phoneLike, me.id);
+      WHERE username = ? COLLATE NOCASE AND id != ? AND COALESCE(status,'active') != 'banned'
+      LIMIT 1
+    `).all(q, me.id);
     return sendJson(res, 200, {
       users: rows.map((r) => ({ username: r.username, email: r.email || null, phone: r.phone || null, created_at: r.created_at })),
     });
