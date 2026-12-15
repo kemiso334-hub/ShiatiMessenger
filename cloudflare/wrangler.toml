@@ -1,0 +1,17 @@
+name = "shiati-messenger"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[d1_databases]
+binding = "DB"
+database_name = "shiati-messenger"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[durable_objects]
+bindings = [
+  { name = "HUB", class_name = "ChatHub" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatHub"]
