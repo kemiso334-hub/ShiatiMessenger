@@ -2,16 +2,14 @@ name = "shiati-messenger"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
-[d1_databases]
+[[d1_databases]]
 binding = "DB"
 database_name = "shiati-messenger"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "391a4f97-926f-4d54-842b-a5a22a7b3bf8"
 
 [durable_objects]
 bindings = [
   { name = "HUB", class_name = "ChatHub" }
 ]
 
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["ChatHub"]
+# ملحوظة: صنف ChatHub أُنشئ وترحيله طُبّق عند أول نشر؛ لا تُعد قاعدة الترحيل v1 مع كل نشر.
